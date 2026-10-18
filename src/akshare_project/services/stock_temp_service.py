@@ -189,7 +189,10 @@ def build_health_payload():
         "active_requests": active_requests,
         "active_daily_request_count": len(active_daily_requests),
         "active_daily_requests": active_daily_requests,
-        "douyin": douyin_local_asr.runtime_readiness(),
+        "douyin": {
+            **douyin_local_asr.runtime_readiness(),
+            "note_ocr_version": douyin_emotion.NOTE_OCR_VERSION,
+        },
     }
 
 

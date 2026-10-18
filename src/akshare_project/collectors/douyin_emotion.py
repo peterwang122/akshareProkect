@@ -54,6 +54,10 @@ DOUYIN_CONTENT_PATH_PATTERN = re.compile(r"/(?P<content_type>video|note)/(?P<con
 NOTE_IMAGE_URL_MARKER = "biz_tag=aweme_images"
 NOTE_VALUE_CROP_START_RATIO = 0.82
 NOTE_VALUE_MIN_X_RATIO = 0.65
+NOTE_ISOLATED_VALUE_START_RATIO = 0.8
+NOTE_ISOLATED_VALUE_SCALES = (3, 4)
+NOTE_ISOLATED_VALUE_MIN_CONFIDENCE = 0.85
+NOTE_OCR_VERSION = "note-ocr-v3-edge-consensus"
 _NOTE_OCR_ENGINE = None
 DOUYIN_SESSION_COOKIE_NAMES = {
     "sessionid",
@@ -83,9 +87,9 @@ class DuplicateTranscriptError(RuntimeError):
 
 
 class IncompleteEmotionTranscriptError(ValueError):
-    """Verified local transcript has some metrics but cannot satisfy four."""
+    """Verified source has some metrics but cannot satisfy four."""
 
-    def __init__(self, transcript, values):
+    def __init__(self, transcript, values, *, source="转写"):
         self.transcript = transcript
         self.values = dict(values)
         confirmed = "、".join(
@@ -96,9 +100,14 @@ class IncompleteEmotionTranscriptError(ValueError):
             aliases[0] for field, aliases in INDEX_SPECS.items() if field not in values
         )
         super().__init__(
-            f"本次转写指标不完整：已确认 {len(values)}/4 项（{confirmed}）；"
+            f"本次{source}指标不完整：已确认 {len(values)}/4 项（{confirmed}）；"
             f"尚无可核验数值：{missing}"
         )
+
+
+class IncompleteEmotionNoteError(IncompleteEmotionTranscriptError):
+    def __init__(self, transcript, values):
+        super().__init__(transcript, values, source="图文 OCR")
 
 
 def print(*args, **kwargs):
@@ -328,7 +337,7 @@ def extract_note_chart_regions(ocr_result, image_height):
     return regions
 
 
-def select_note_right_edge_value(ocr_result, crop_width):
+def select_note_right_edge_value(ocr_result, crop_width, *, x_offset=0):
     candidates = []
     for item in ocr_result:
         text = _ocr_line_text(item)
@@ -341,7 +350,7 @@ def select_note_right_edge_value(ocr_result, crop_width):
         points = [point for point in box if isinstance(point, (list, tuple)) and len(point) >= 2]
         if not points:
             continue
-        right_x = max(float(point[0]) for point in points)
+        right_x = max(float(point[0]) for point in points) - x_offset
         if right_x < crop_width * NOTE_VALUE_MIN_X_RATIO:
             continue
         candidates.append((right_x, value))
@@ -350,13 +359,91 @@ def select_note_right_edge_value(ocr_result, crop_width):
     return max(candidates, key=lambda item: item[0])[1]
 
 
+def extract_note_text_emotions(raw_lines):
+    text = re.sub(r"\s+", "", "".join(raw_lines))
+    alias_fields = {
+        alias.upper(): field_name
+        for field_name, aliases in INDEX_SPECS.items()
+        for alias in aliases
+    }
+    alias_pattern = "|".join(
+        re.escape(alias) for alias in sorted(alias_fields, key=len, reverse=True)
+    )
+    pattern = (
+        rf"(?:情绪|恐贪|恐慌)(?:指标|值|数值)?(?:显示|如下|为|是)?[，,：:]*"
+        rf"(?P<indices>(?:{alias_pattern})(?:[、，,/／和与及]*(?:{alias_pattern})){{1,3}})"
+        rf"(?:的)?(?:情绪|恐贪|恐慌)?(?:指标|数值|值)?(?:分别|依次)(?:是|为|[:：=])?"
+        rf"(?P<values>\d+(?:[/／]\d+)+)(?![\d./／A-Za-z])"
+    )
+    values = {}
+    for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+        fields = [
+            alias_fields[alias.upper()]
+            for alias in re.findall(alias_pattern, match.group("indices"), flags=re.IGNORECASE)
+        ]
+        numbers = re.split(r"[/／]", match.group("values"))
+        if len(fields) != len(numbers) or len(set(fields)) != len(fields):
+            raise ValueError("图文情绪指数与数值不能一一对应")
+        for field_name, number in zip(fields, numbers):
+            value = _validate_metric_value(float(number), INDEX_SPECS[field_name][0])
+            if field_name in values and values[field_name] != value:
+                raise ValueError(f"图文中{INDEX_SPECS[field_name][0]}情绪指标存在歧义")
+            values[field_name] = value
+    return values
+
+
+def extract_isolated_note_value(crop, field_name):
+    edge_start = int(crop.shape[1] * NOTE_ISOLATED_VALUE_START_RATIO)
+    edge = crop[:, edge_start:]
+    padding = 64
+    readings = []
+    evidence = []
+    for scale in NOTE_ISOLATED_VALUE_SCALES:
+        enlarged = cv2.resize(edge, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        padded = cv2.copyMakeBorder(
+            enlarged, padding, padding, padding, padding,
+            cv2.BORDER_CONSTANT, value=(255, 255, 255),
+        )
+        result = _ocr_image(padded)
+        evidence.append(f"[{INDEX_SPECS[field_name][0]}右侧独立数值{scale}倍]")
+        evidence.extend(_ocr_line_text(item) for item in result if _ocr_line_text(item))
+        candidates = set()
+        for item in result:
+            if len(item) < 3 or float(item[2]) < NOTE_ISOLATED_VALUE_MIN_CONFIDENCE:
+                continue
+            points = [point for point in item[0] if len(point) >= 2]
+            if not points:
+                continue
+            xs = [float(point[0]) for point in points]
+            ys = [float(point[1]) for point in points]
+            if (min(xs) < padding or max(xs) > padding + enlarged.shape[1]
+                    or min(ys) < padding or max(ys) > padding + enlarged.shape[0]):
+                continue
+            # Map back to the full right crop; padding must not relax its threshold.
+            value = select_note_right_edge_value(
+                [item], crop.shape[1] * scale,
+                x_offset=padding - edge_start * scale,
+            )
+            if value is not None:
+                candidates.add(value)
+        readings.append(next(iter(candidates)) if len(candidates) == 1 else None)
+    if readings[0] is not None and len(set(readings)) == 1:
+        return readings[0], evidence
+    return None, evidence
+
+
 def extract_note_emotions_from_image(image):
     image_height, image_width = image.shape[:2]
     full_ocr_result = _ocr_image(image)
     chart_regions = extract_note_chart_regions(full_ocr_result, image_height)
     values = {}
+    raw_lines = [_ocr_line_text(item) for item in full_ocr_result if _ocr_line_text(item)]
+    # Text-only notes explicitly list index names and slash-separated values.
+    text_values = extract_note_text_emotions(raw_lines)
+    if text_values:
+        return text_values, raw_lines
     if not chart_regions:
-        return values, [_ocr_line_text(item) for item in full_ocr_result if _ocr_line_text(item)]
+        return values, raw_lines
 
     crop_start = int(image_width * NOTE_VALUE_CROP_START_RATIO)
     for field_name, (start_y, end_y) in chart_regions.items():
@@ -364,10 +451,35 @@ def extract_note_emotions_from_image(image):
         enlarged = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
         crop_ocr_result = _ocr_image(enlarged)
         value = select_note_right_edge_value(crop_ocr_result, enlarged.shape[1])
+        raw_lines.append(f"[{INDEX_SPECS[field_name][0]}右侧原图]")
+        raw_lines.extend(_ocr_line_text(item) for item in crop_ocr_result if _ocr_line_text(item))
+        if value is None:
+            # A colored line touching a gray label can turn 14 into V14.
+            # Remove only saturated pixels; never strip letters from OCR text.
+            neutral = enlarged.copy()
+            neutral[cv2.cvtColor(neutral, cv2.COLOR_BGR2HSV)[:, :, 1] > 60] = 255
+            neutral_ocr_result = _ocr_image(neutral)
+            value = select_note_right_edge_value(neutral_ocr_result, neutral.shape[1])
+            raw_lines.append(f"[{INDEX_SPECS[field_name][0]}去彩色曲线]")
+            raw_lines.extend(_ocr_line_text(item) for item in neutral_ocr_result if _ocr_line_text(item))
+            if value is None:
+                # Edge-adjacent thin digits need whitespace for text detection.
+                padded = cv2.copyMakeBorder(
+                    neutral, 24, 24, 24, 80, cv2.BORDER_CONSTANT,
+                    value=(255, 255, 255),
+                )
+                padded_ocr_result = _ocr_image(padded)
+                value = select_note_right_edge_value(
+                    padded_ocr_result, neutral.shape[1], x_offset=24,
+                )
+                raw_lines.append(f"[{INDEX_SPECS[field_name][0]}去彩色曲线并补白边]")
+                raw_lines.extend(_ocr_line_text(item) for item in padded_ocr_result if _ocr_line_text(item))
+        if value is None:
+            value, isolated_evidence = extract_isolated_note_value(crop, field_name)
+            raw_lines.extend(isolated_evidence)
         if value is not None:
             values[field_name] = value
 
-    raw_lines = [_ocr_line_text(item) for item in full_ocr_result if _ocr_line_text(item)]
     return values, raw_lines
 
 
@@ -418,16 +530,19 @@ async def request_note_ocr_transcript(page, note_url):
         if raw_lines:
             raw_sections.append(f"[图片{image_index}]\n" + "\n".join(raw_lines))
 
-    missing_fields = [field_name for field_name in INDEX_SPECS if field_name not in values]
-    if missing_fields:
-        missing_labels = "、".join(INDEX_SPECS[field_name][0] for field_name in missing_fields)
-        raise ValueError(f"图文 OCR 缺少情绪指标：{missing_labels}")
-
     normalized_lines = [
         f"{INDEX_SPECS[field_name][0]}情绪指标：{values[field_name]:g}"
         for field_name in INDEX_SPECS
+        if field_name in values
     ]
-    return "\n".join(normalized_lines + ["", *raw_sections]), values
+    transcript = "\n".join(normalized_lines + ["", *raw_sections])
+    missing_fields = [field_name for field_name in INDEX_SPECS if field_name not in values]
+    if missing_fields:
+        if values:
+            raise IncompleteEmotionNoteError(transcript, values)
+        missing_labels = "、".join(INDEX_SPECS[field_name][0] for field_name in missing_fields)
+        raise ValueError(f"图文 OCR 缺少情绪指标：{missing_labels}")
+    return transcript, values
 
 
 def is_emotion_content_candidate(card, target_date):
@@ -1233,12 +1348,13 @@ def _build_raw_row(video_card, values, transcript, status):
 
 async def _persist_partial(video_card, error):
     emotion_date = video_card["published_at"].astimezone(SHANGHAI_TZ).date().isoformat()
+    is_note = video_card.get("content_type", "video") == "note"
     db_tools = DbTools()
     await db_tools.init_pool()
     try:
         normalized = await db_tools.batch_douyin_emotion_to_excel(
             emotion_date, video_card["video_id"], error.values,
-            data_source="douyin_local_asr", allow_partial=True,
+            data_source="douyin_coze" if is_note else "douyin_local_asr", allow_partial=True,
         )
         await db_tools.upsert_douyin_emotion_daily(
             [_build_raw_row(video_card, error.values, error.transcript, "PARTIAL")]
@@ -1250,8 +1366,9 @@ async def _persist_partial(video_card, error):
         "video_id": video_card["video_id"], "video_url": video_card["video_url"],
         "values": error.values,
         "missing_fields": [field for field in INDEX_SPECS if field not in error.values],
-        "missing_reason": "作品转写未提供可核验数值", "normalized": normalized,
-        "extraction_method": ASR_METHOD,
+        "missing_reason": "图文 OCR 未识别到可核验数值" if is_note else "作品转写未提供可核验数值",
+        "normalized": normalized,
+        "extraction_method": "note_rapidocr+local_parser" if is_note else ASR_METHOD,
     }
 
 
@@ -1355,10 +1472,13 @@ async def _recover_existing_transcript(video_card):
         transcript_date = extract_labeled_transcript_date(transcript)
         if transcript_date and transcript_date != emotion_date:
             return None
-        await assert_transcript_is_new(video_card, transcript)
+        is_note = video_card.get("content_type", "video") == "note"
+        # Raw chart diagnostics contain axis ticks, not additional metrics.
+        metric_text = transcript.split("\n\n", 1)[0] if is_note else transcript
+        await assert_transcript_is_new(video_card, metric_text)
         values = (
-            parse_transcript_emotions(transcript)
-            if video_card.get("content_type", "video") == "note"
+            parse_transcript_emotions(metric_text)
+            if is_note
             else _parse_video_transcript(transcript)
         )
         return transcript, values

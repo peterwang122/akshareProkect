@@ -1,9 +1,14 @@
 import asyncio
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+import cv2
+import numpy as np
+
+from akshare_project.collectors import douyin_emotion as collector
 
 from akshare_project.collectors.douyin_emotion import (
     build_update_found_failed_result,
@@ -600,6 +605,63 @@ def test_douyin_login_requires_real_session_cookie():
     ) is False
 
 
+def test_note_text_ocr_reads_named_values_across_wrapped_lines(monkeypatch):
+    lines = [
+        "10月15日复盘", "某只沪深300etf今日成交194亿",
+        "信号，情绪指标显示，上证50沪深300中",
+        "证500中证1000的数值分别是14/3/1/2，",
+        "除上证50以外，其余3个都降到了小个位数",
+    ]
+    result = [
+        ([[10, y], [280, y], [280, y + 15], [10, y + 15]], line, .99)
+        for index, line in enumerate(lines)
+        for y in [index * 20]
+    ]
+    calls = []
+
+    def ocr(image):
+        calls.append(image)
+        return result
+
+    monkeypatch.setattr(collector, "_ocr_image", ocr)
+    values, evidence = collector.extract_note_emotions_from_image(
+        np.zeros((400, 300, 3), dtype=np.uint8)
+    )
+    assert values == {"sz50_emotion": 14, "hs300_emotion": 3,
+                      "zz500_emotion": 1, "zz1000_emotion": 2}
+    assert evidence == lines
+    assert len(calls) == 1
+
+
+def test_note_text_ocr_follows_explicit_order_and_keeps_missing_index_absent():
+    assert collector.extract_note_text_emotions([
+        "情绪指标显示，中证1000、沪深300、中证500的数值分别是5／3／1。"
+    ]) == {"zz1000_emotion": 5, "hs300_emotion": 3, "zz500_emotion": 1}
+    assert collector.extract_note_text_emotions([
+        "情绪指标显示，hs300、sz50的数值分别是3/14。"
+    ]) == {"hs300_emotion": 3, "sz50_emotion": 14}
+
+
+@pytest.mark.parametrize("text", [
+    "上证50沪深300中证500中证1000分别是14/3/1/2",
+    "情绪指标显示，上证50沪深300中证500中证1000的数值分别是14/3/1/2.5",
+    "情绪指标显示，上证50沪深300中证500中证1000，2026/10/15",
+])
+def test_note_text_ocr_never_guesses_unlabelled_or_decimal_lists(text):
+    assert collector.extract_note_text_emotions([text]) == {}
+
+
+@pytest.mark.parametrize("text", [
+    "情绪指标显示，上证50沪深300中证500中证1000的数值分别是14/3/1",
+    "情绪指标显示，上证50沪深300的数值分别是14/101",
+    "情绪指标显示，上证50上证50的数值分别是14/3",
+    "情绪指标显示，上证50沪深300的数值分别是14/3。情绪指标显示，上证50沪深300的数值分别是15/3",
+])
+def test_note_text_ocr_rejects_ambiguous_and_invalid_lists(text):
+    with pytest.raises(ValueError):
+        collector.extract_note_text_emotions([text])
+
+
 def test_extract_note_chart_slots_uses_chart_title_position():
     ocr_result = [
         ([[10, 10], [200, 10], [200, 40], [10, 40]], "上证50情绪指标", 0.99),
@@ -644,3 +706,239 @@ def test_select_note_right_edge_value_ignores_axis_labels():
     ]
 
     assert select_note_right_edge_value(ocr_result, crop_width=630) == 73
+
+
+def test_note_ocr_removes_colored_line_only_when_numeric_label_is_missing(monkeypatch):
+    image = np.full((100, 100, 3), 255, dtype=np.uint8)
+    image[50, 90] = [0, 0, 255]
+    image[60, 90] = [0, 180, 0]
+    image[70, 90] = [80, 80, 80]
+    calls = []
+
+    def ocr(crop):
+        calls.append(crop.copy())
+        if len(calls) == 1:
+            return [([[10, 0], [80, 0], [80, 10], [10, 10]], "沪深300情绪指标", .99)]
+        if len(calls) == 2:
+            return [([[25, 90], [35, 90], [35, 110], [25, 110]], "V14", .94)]
+        return [([[25, 90], [35, 90], [35, 110], [25, 110]], "14", .99)]
+
+    monkeypatch.setattr(collector, "_ocr_image", ocr)
+    values, evidence = collector.extract_note_emotions_from_image(image)
+    assert values == {"hs300_emotion": 14}
+    assert "V14" in evidence and "14" in evidence
+    assert len(calls) == 3
+    assert np.all(calls[2][100, 16] == 255)
+    assert np.all(calls[2][120, 16] == 255)
+    assert np.array_equal(calls[2][140, 16], calls[1][140, 16])
+
+
+def test_note_ocr_keeps_plain_numeric_result_without_fallback(monkeypatch):
+    responses = iter([
+        [([[10, 0], [80, 0], [80, 10], [10, 10]], "中证500情绪指标", .99)],
+        [([[25, 90], [35, 90], [35, 110], [25, 110]], "5", .99)],
+    ])
+    monkeypatch.setattr(collector, "_ocr_image", lambda image: next(responses))
+    values, _ = collector.extract_note_emotions_from_image(np.zeros((100, 100, 3), dtype=np.uint8))
+    assert values == {"zz500_emotion": 5}
+    assert list(responses) == []
+
+
+@pytest.mark.parametrize("label, expected", [("11", 11), ("V11", None), ("101", None)])
+def test_note_ocr_pads_edge_digits_without_changing_pixels_or_parsing_rules(monkeypatch, label, expected):
+    image = np.full((100, 100, 3), 255, dtype=np.uint8)
+    image[50, 90] = [80, 80, 80]
+    calls = []
+
+    def ocr(crop):
+        calls.append(crop.copy())
+        if len(calls) == 1:
+            return [([[10, 0], [80, 0], [80, 10], [10, 10]], "沪深300情绪指标", .99)]
+        if len(calls) != 4:
+            return []
+        return [([[49, 110], [59, 110], [59, 130], [49, 130]], label, .99)]
+
+    monkeypatch.setattr(collector, "_ocr_image", ocr)
+    values, evidence = collector.extract_note_emotions_from_image(image)
+    assert values == ({"hs300_emotion": expected} if expected is not None else {})
+    assert len(calls) == (4 if expected is not None else 6)
+    assert np.array_equal(calls[3][24:-24, 24:-80], calls[2])
+    assert np.all(calls[3][:24] == 255)
+    assert np.all(calls[3][-24:] == 255)
+    assert np.all(calls[3][:, :24] == 255)
+    assert np.all(calls[3][:, -80:] == 255)
+    assert "[沪深300去彩色曲线并补白边]" in evidence
+
+
+def test_note_padded_ocr_keeps_original_right_edge_threshold():
+    result = [([[35, 30], [46, 30], [46, 50], [35, 50]], "11", .99)]
+    assert collector.select_note_right_edge_value(result, 36) == 11
+    assert collector.select_note_right_edge_value(result, 36, x_offset=24) is None
+
+
+def test_note_numeric_parser_never_strips_letters_or_accepts_out_of_range():
+    for label in ["V14", "14V", "-1", "101"]:
+        result = [([[25, 90], [35, 90], [35, 110], [25, 110]], label, .99)]
+        assert collector.select_note_right_edge_value(result, 36) is None
+
+
+def test_note_isolated_label_requires_two_consistent_scales_and_original_pixels(monkeypatch):
+    crop = np.full((100, 100, 3), 255, dtype=np.uint8)
+    crop[40:60, 90:95] = [80, 80, 80]
+    calls = []
+
+    def ocr(image):
+        calls.append(image.copy())
+        scale = collector.NOTE_ISOLATED_VALUE_SCALES[len(calls) - 1]
+        x, y = 64 + 10 * scale, 64 + 40 * scale
+        return [([[x, y], [x + 5 * scale, y],
+                  [x + 5 * scale, y + 20 * scale], [x, y + 20 * scale]], '5', .96)]
+
+    monkeypatch.setattr(collector, '_ocr_image', ocr)
+    value, evidence = collector.extract_isolated_note_value(crop, 'zz1000_emotion')
+    assert value == 5
+    assert len(calls) == 2
+    for image, scale in zip(calls, collector.NOTE_ISOLATED_VALUE_SCALES):
+        expected = cv2.resize(crop[:, 80:], None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        assert np.array_equal(image[64:-64, 64:-64], expected)
+    assert '[中证1000右侧独立数值3倍]' in evidence
+    assert '[中证1000右侧独立数值4倍]' in evidence
+
+
+@pytest.mark.parametrize('labels, confidence', [
+    (('5', '6'), .99), (('5', '5'), .70), (('V5', 'V5'), .99),
+    (('1014', '1014'), .99), (('-1', '-1'), .99), (('101', '101'), .99),
+])
+def test_note_isolated_label_rejects_disagreement_low_confidence_and_non_values(monkeypatch, labels, confidence):
+    labels = iter(labels)
+    monkeypatch.setattr(collector, '_ocr_image', lambda image: [
+        ([[75, 75], [100, 75], [100, 110], [75, 110]], next(labels), confidence)
+    ])
+    value, _ = collector.extract_isolated_note_value(np.zeros((100, 100, 3), dtype=np.uint8), 'zz1000_emotion')
+    assert value is None
+
+
+@pytest.mark.parametrize('boxes', [
+    [([[10, 75], [30, 75], [30, 110], [10, 110]], '5', .99)],
+    [([[75, 75], [100, 75], [100, 110], [75, 110]], '5', .99),
+     ([[75, 150], [100, 150], [100, 185], [75, 185]], '6', .99)],
+])
+def test_note_isolated_label_rejects_padding_and_multiple_values(monkeypatch, boxes):
+    monkeypatch.setattr(collector, '_ocr_image', lambda image: boxes)
+    value, _ = collector.extract_isolated_note_value(np.zeros((100, 100, 3), dtype=np.uint8), 'zz1000_emotion')
+    assert value is None
+
+
+def test_note_20261016_real_image_recovers_all_four_without_estimates():
+    image = cv2.imread(str(Path(__file__).parent / 'fixtures/douyin_emotion_20261016.webp'))
+    assert image is not None
+    values, evidence = collector.extract_note_emotions_from_image(image)
+    assert values == {'sz50_emotion': 20, 'hs300_emotion': 8,
+                      'zz500_emotion': 4, 'zz1000_emotion': 5}
+    assert '[中证1000右侧独立数值3倍]' in evidence
+    assert '[中证1000右侧独立数值4倍]' in evidence
+
+
+@pytest.mark.parametrize("values", [
+    {"sz50_emotion": 43, "hs300_emotion": 14, "zz500_emotion": 5, "zz1000_emotion": 9},
+    {"sz50_emotion": 43, "zz500_emotion": 5, "zz1000_emotion": 9},
+    {},
+])
+def test_note_transcript_retains_verified_subset_and_ocr_evidence(monkeypatch, values):
+    class Response:
+        ok = True
+
+        async def body(self):
+            return cv2.imencode(".png", np.zeros((100, 100, 3), dtype=np.uint8))[1].tobytes()
+
+    class Page:
+        request = None
+
+        def __init__(self):
+            self.request = self
+
+        async def goto(self, *args, **kwargs):
+            pass
+
+        async def wait_for_timeout(self, *args):
+            pass
+
+        def locator(self, *args):
+            return self
+
+        async def evaluate_all(self, *args):
+            return ["https://example.test/chart.png?biz_tag=aweme_images"]
+
+        async def get(self, *args):
+            return Response()
+
+    monkeypatch.setattr(collector, "extract_note_emotions_from_image", lambda image: (values, ["原图识别证据"]))
+    if len(values) == 4:
+        transcript, actual = asyncio.run(collector.request_note_ocr_transcript(Page(), "https://example.test/note/1"))
+        assert actual == values
+        assert "沪深300情绪指标：14" in transcript and "原图识别证据" in transcript
+    elif values:
+        with pytest.raises(collector.IncompleteEmotionNoteError) as raised:
+            asyncio.run(collector.request_note_ocr_transcript(Page(), "https://example.test/note/1"))
+        assert raised.value.values == values
+        assert "原图识别证据" in raised.value.transcript
+        assert "图文 OCR" in str(raised.value) and "沪深300" in str(raised.value)
+    else:
+        with pytest.raises(ValueError, match="图文 OCR 缺少情绪指标"):
+            asyncio.run(collector.request_note_ocr_transcript(Page(), "https://example.test/note/1"))
+
+
+def test_note_partial_persistence_preserves_ocr_source_and_diagnostics(monkeypatch):
+    captured = {}
+
+    class Database:
+        async def init_pool(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def batch_douyin_emotion_to_excel(self, target_date, video_id, values, **kwargs):
+            captured.update(values=values, kwargs=kwargs)
+            return {"available_rows": 3, "upserted_rows": 3, "protected_names": []}
+
+        async def upsert_douyin_emotion_daily(self, rows):
+            captured["raw"] = rows[0]
+
+    monkeypatch.setattr(collector, "DbTools", Database)
+    values = {"sz50_emotion": 43, "zz500_emotion": 5, "zz1000_emotion": 9}
+    error = collector.IncompleteEmotionNoteError("原图识别证据", values)
+    card = {"video_id": "123", "video_url": "https://example.test/note/123", "content_type": "note", "published_at": datetime(2026, 10, 12, 19, tzinfo=SHANGHAI_TZ)}
+    result = asyncio.run(collector._persist_partial(card, error))
+    assert result["extraction_method"] == "note_rapidocr+local_parser"
+    assert result["missing_fields"] == ["hs300_emotion"]
+    assert captured["kwargs"] == {"data_source": "douyin_coze", "allow_partial": True}
+    assert captured["raw"]["raw_ocr_text"] == "原图识别证据"
+    assert captured["raw"]["hs300_emotion"] is None
+    assert captured["raw"]["extraction_status"] == "PARTIAL"
+
+
+def test_note_recovery_does_not_parse_axis_ticks_or_diagnostics_as_values(monkeypatch):
+    metrics = "上证50情绪指标：43\n沪深300情绪指标：14\n中证500情绪指标：5\n中证1000情绪指标：9"
+    evidence = "\n\n[图片2]\n上证50情绪指标\n100\n80\n60\n[沪深300右侧原图]\nV14"
+    record = {"emotion_date": "2026-10-12", "account_id": collector.ACCOUNT_ID, "extraction_method": "note_rapidocr+local_parser", "raw_ocr_text": metrics + evidence}
+
+    class Database:
+        async def init_pool(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def get_douyin_emotion_by_video_id(self, video_id):
+            return record
+
+    async def check_new(card, transcript):
+        assert transcript == metrics
+
+    monkeypatch.setattr(collector, "DbTools", Database)
+    monkeypatch.setattr(collector, "assert_transcript_is_new", check_new)
+    card = {"video_id": "123", "content_type": "note", "published_at": datetime(2026, 10, 12, 19, tzinfo=SHANGHAI_TZ)}
+    transcript, values = asyncio.run(collector._recover_existing_transcript(card))
+    assert transcript == metrics + evidence
+    assert values == {"sz50_emotion": 43, "hs300_emotion": 14, "zz500_emotion": 5, "zz1000_emotion": 9}

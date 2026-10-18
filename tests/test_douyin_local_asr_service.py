@@ -155,6 +155,7 @@ def test_health_reports_only_readiness_and_request_metadata(monkeypatch):
         assert health["active_requests"][0]["task_name"] == "stock_hfq_request"
         assert health["douyin"] == {
             "extraction_engine": "local_turbo_asr", "asr_ready": False,
+            "note_ocr_version": "note-ocr-v3-edge-consensus",
         }
     assert stock_temp_service.build_health_payload()["active_request_count"] == 0
 
