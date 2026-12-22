@@ -1,10 +1,12 @@
 import asyncio
 import json
+import os
 import re
 import sys
 import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import akshare as ak
@@ -31,6 +33,9 @@ SZ_SOURCES = ["A股列表"]
 SH_ALLOWED_BOARDS = {"主板A股", "科创板"}
 SZ_ALLOWED_BOARDS = {"主板", "创业板"}
 OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS = 2.0
+SZSE_METRICS_RECHECK_LIMIT = 128
+# Leave ten minutes before FIT's four-hour HTTP timeout for outstanding I/O and cleanup.
+OFFICIAL_REQUEST_BUDGET_SECONDS = 3 * 3600 + 50 * 60
 SSE_OFFICIAL_DAILY_SOURCE = "sse_official_daily"
 SZSE_OFFICIAL_DAILY_SOURCE = "szse_official_daily"
 SSE_OFFICIAL_DAILY_URL = "https://query.sse.com.cn/sseQuery/commonQuery.do"
@@ -889,6 +894,26 @@ def build_hist_metric_update_rows(prefixed_code, history_rows, repair_start_date
     return updates
 
 
+def official_request_interval(exchange, override=None):
+    if override is not None:
+        return override
+    if exchange == "SZ" and os.getenv("SZSE_OFFICIAL_INTERVAL_SECONDS", "1").strip() in {"1", "1.0"}:
+        return 1.0
+    return OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS
+
+
+def retry_after_seconds(value):
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    try:
+        if text.isascii() and text.isdigit():
+            return int(text)
+        return max(0, (parsedate_to_datetime(text) - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 class OfficialExchangeRateLimiter:
     def __init__(self, interval_seconds=OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS, sleep_func=asyncio.sleep, monotonic_func=time.monotonic):
         self.interval_seconds = max(0.0, float(interval_seconds or 0))
@@ -896,15 +921,36 @@ class OfficialExchangeRateLimiter:
         self.monotonic_func = monotonic_func
         self._lock = asyncio.Lock()
         self._next_allowed_at = 0.0
+        self._slow_until = 0.0
+        self._deadline = self.monotonic_func() + OFFICIAL_REQUEST_BUDGET_SECONDS
+        self.stopped_reason = None
+
+    def on_transient_error(self, retry_after, *, slow_down):
+        now = self.monotonic_func()
+        if retry_after > 120:
+            # Never retry earlier than the exchange requested, even for the next code.
+            self.stopped_reason = "Retry-After exceeds 120s"
+            return
+        if slow_down and self.interval_seconds < OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS:
+            self._slow_until = now + 300
+            retry_after = max(retry_after, OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS)
+        self._next_allowed_at = max(self._next_allowed_at, now + retry_after)
 
     async def wait(self):
         async with self._lock:
             now = self.monotonic_func()
+            if max(now, self._next_allowed_at) >= self._deadline:
+                self.stopped_reason = "official request time budget exhausted"
+            if self.stopped_reason:
+                raise TimeoutError(self.stopped_reason)
             sleep_seconds = self._next_allowed_at - now
             if sleep_seconds > 0:
                 await self.sleep_func(sleep_seconds)
                 now = self.monotonic_func()
-            self._next_allowed_at = now + self.interval_seconds
+            interval = self.interval_seconds
+            if now < self._slow_until:
+                interval = max(interval, OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS)
+            self._next_allowed_at = now + interval
 
 
 class OfficialExchangeHttpClient:
@@ -918,7 +964,7 @@ class OfficialExchangeHttpClient:
         sleep_func=asyncio.sleep,
     ):
         self.exchange = str(exchange or "").strip().upper()
-        self.limiter = limiter or OfficialExchangeRateLimiter()
+        self.limiter = limiter or OfficialExchangeRateLimiter(official_request_interval(self.exchange))
         self.timeout = timeout
         self.max_attempts = max(1, int(max_attempts or 1))
         self.retry_backoff_seconds = max(0.0, float(retry_backoff_seconds or 0))
@@ -948,7 +994,14 @@ class OfficialExchangeHttpClient:
                     or status_code == 429
                     or (status_code is not None and status_code >= 500)
                 )
-                if not retryable or attempt >= self.max_attempts:
+                if not retryable:
+                    raise
+                headers_received = getattr(exc.response, "headers", {})
+                self.limiter.on_transient_error(
+                    retry_after_seconds(headers_received.get("Retry-After")),
+                    slow_down=self.exchange == "SZ",
+                )
+                if self.limiter.stopped_reason or attempt >= self.max_attempts:
                     raise
                 await self.sleep_func(
                     min(8.0, self.retry_backoff_seconds * (2 ** (attempt - 1)))
@@ -1187,6 +1240,21 @@ async def fetch_sse_official_daily_row(client, stock_row, target_date):
     return build_sse_official_row(stock_row, target_date, result_row), payload
 
 
+class SzseMetricsPending(ValueError):
+    def __init__(self, daily_row, metrics_date):
+        super().__init__(f"SZSE metrics latest date {metrics_date} precedes target {daily_row['trade_date']}")
+        self.daily_row = daily_row
+
+
+async def fetch_szse_metrics(client, stock_code):
+    metrics_text = await client.get_text(
+        SZSE_OFFICIAL_KEY_INDEX_URL,
+        params={"secCode": stock_code},
+        headers={"Referer": f"{SZSE_OFFICIAL_REFERER_URL}?code={stock_code}"},
+    )
+    return parse_json_or_jsonp(metrics_text)
+
+
 async def fetch_szse_official_daily_row(client, stock_row, target_date):
     stock_code = normalize_stock_code(stock_row.get("stock_code"))
     history_text = await client.get_text(
@@ -1199,23 +1267,19 @@ async def fetch_szse_official_daily_row(client, stock_row, target_date):
     if not daily_row:
         return None, history_payload, None
 
-    metrics_text = await client.get_text(
-        SZSE_OFFICIAL_KEY_INDEX_URL,
-        params={"secCode": stock_code},
-        headers={"Referer": f"{SZSE_OFFICIAL_REFERER_URL}?code={stock_code}"},
-    )
-    metrics_payload = parse_json_or_jsonp(metrics_text)
-    target_date_text = normalize_trade_date_text(target_date)
+    metrics_payload = await fetch_szse_metrics(client, stock_code)
+    metrics_date = parse_trade_date(metrics_payload.get("lastDate"))
+    target = parse_trade_date(target_date)
+    today = date.today()
+    if target == today and metrics_date and metrics_date < target:
+        raise SzseMetricsPending(daily_row, metrics_date)
     return (
         build_szse_official_row(
             stock_row,
             target_date,
             daily_row,
             metrics_payload,
-            allow_historical_metrics_fallback=(
-                bool(target_date_text)
-                and target_date_text < date.today().isoformat()
-            ),
+            allow_historical_metrics_fallback=bool(target and target < today),
         ),
         history_payload,
         metrics_payload,
@@ -1227,9 +1291,9 @@ async def collect_exchange_official_rows(
     stock_rows,
     target_date,
     db_tools=None,
-    request_interval_seconds=OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS,
+    request_interval_seconds=None,
 ):
-    limiter = OfficialExchangeRateLimiter(interval_seconds=request_interval_seconds)
+    limiter = OfficialExchangeRateLimiter(official_request_interval(exchange, request_interval_seconds))
     client = OfficialExchangeHttpClient(exchange=exchange, limiter=limiter)
     missing_codes = []
     failed_items = []
@@ -1238,6 +1302,18 @@ async def collect_exchange_official_rows(
     upserted_count = 0
     turnover_amount_count = 0
     collected_codes = []
+    pending_metrics = []
+    metrics_recovered = 0
+
+    async def save(row):
+        nonlocal upserted_count, row_count, turnover_amount_count
+        if db_tools is not None:
+            upserted_count += await db_tools.upsert_stock_exchange_official_daily_data([row])
+        row_count += 1
+        collected_codes.append(normalize_prefixed_code(row.get("prefixed_code")))
+        if normalize_numeric(row.get("turnover_amount")) is not None:
+            turnover_amount_count += 1
+
     try:
         for index, stock_row in enumerate(stock_rows, start=1):
             stock_code = normalize_stock_code(stock_row.get("stock_code"))
@@ -1259,12 +1335,7 @@ async def collect_exchange_official_rows(
                     raise ValueError(f"unsupported exchange: {exchange}")
 
                 if row:
-                    if db_tools is not None:
-                        upserted_count += await db_tools.upsert_stock_exchange_official_daily_data([row])
-                    row_count += 1
-                    collected_codes.append(normalize_prefixed_code(row.get("prefixed_code")))
-                    if normalize_numeric(row.get("turnover_amount")) is not None:
-                        turnover_amount_count += 1
+                    await save(row)
                     if row_count % 100 == 0:
                         LOGGER.info(
                             "stock exchange official daily progress: "
@@ -1274,6 +1345,27 @@ async def collect_exchange_official_rows(
                         )
                 else:
                     missing_codes.append(stock_code)
+            except SzseMetricsPending as exc:
+                # Retain just the confirmed target-day bar, never the full history.
+                latest_source_date = max(latest_source_date or "", exc.daily_row["trade_date"])
+                if len(pending_metrics) < SZSE_METRICS_RECHECK_LIMIT:
+                    pending_metrics.append((stock_row, exc.daily_row))
+                else:
+                    failed_items.append({"stock_code": stock_code, "error": str(exc)})
+            except Exception as exc:
+                failed_items.append({"stock_code": stock_code, "error": str(exc)})
+
+        # Give late metrics the whole first pass to catch up. Never relax the date
+        # check on this second pass, including when the run crossed midnight.
+        for stock_row, daily_row in pending_metrics:
+            stock_code = normalize_stock_code(stock_row.get("stock_code"))
+            try:
+                metrics = await fetch_szse_metrics(client, stock_code)
+                row = build_szse_official_row(stock_row, target_date, daily_row, metrics)
+                if not row or not extract_szse_now_metrics(metrics):
+                    raise ValueError("SZSE metrics incomplete on recheck")
+                await save(row)
+                metrics_recovered += 1
             except Exception as exc:
                 failed_items.append({"stock_code": stock_code, "error": str(exc)})
     finally:
@@ -1286,6 +1378,9 @@ async def collect_exchange_official_rows(
         "upserted_count": upserted_count,
         "turnover_amount_count": turnover_amount_count,
         "collected_codes": collected_codes,
+        "metrics_rechecks": len(pending_metrics),
+        "metrics_recovered": metrics_recovered,
+        "stopped_reason": limiter.stopped_reason,
         "missing_codes": missing_codes,
         "missing_count": len(missing_codes),
         "failed_items": failed_items,
@@ -1410,7 +1505,7 @@ async def sync_daily(selected_codes=None, db_tools=None):
             await db_tools.close()
 
 
-async def sync_exchange_official_daily(selected_codes=None, db_tools=None, target_date=None, request_interval_seconds=OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS):
+async def sync_exchange_official_daily(selected_codes=None, db_tools=None, target_date=None, request_interval_seconds=None):
     own_db = db_tools is None
     db_tools = db_tools or DbTools()
     if own_db:
@@ -1533,8 +1628,10 @@ async def sync_exchange_official_daily(selected_codes=None, db_tools=None, targe
         )
 
         exchange_failures = []
-        for result in (sh_result, sz_result):
-            if result["target_count"] > 0 and result["row_count"] == 0:
+        for result, pending in ((sh_result, sh_pending_result), (sz_result, sz_pending_result)):
+            if pending.get("stopped_reason"):
+                exchange_failures.append(f"{result['exchange']}采集暂停：{pending['stopped_reason']}")
+            elif result["target_count"] > 0 and result["row_count"] == 0:
                 exchange_failures.append(
                     f"{result['exchange']}目标日{target_date_text}无数据"
                     f"（源最新{result.get('latest_source_date') or '-'}，失败{result['failed_count']}，缺失{result['missing_count']}）"
@@ -1564,6 +1661,8 @@ async def sync_exchange_official_daily(selected_codes=None, db_tools=None, targe
                 "latest_source_date": sz_result.get("latest_source_date"),
                 "resumed_count": sz_result["resumed_count"],
                 "pending_count": sz_result["pending_count"],
+                "metrics_rechecks": sz_pending_result.get("metrics_rechecks", 0),
+                "metrics_recovered": sz_pending_result.get("metrics_recovered", 0),
                 "missing_samples": sz_result["missing_codes"][:10],
                 "failed_samples": sz_result["failed_items"][:5],
             },
@@ -1574,7 +1673,9 @@ async def sync_exchange_official_daily(selected_codes=None, db_tools=None, targe
             "stock exchange official daily finished: "
             f"target_date={target_date_text}, upserted={upserted}, "
             f"sh={sh_result['row_count']}/{sh_result['target_count']}, "
-            f"sz={sz_result['row_count']}/{sz_result['target_count']}"
+            f"sz={sz_result['row_count']}/{sz_result['target_count']}, "
+            f"sz_metrics_recovered={summary['sz']['metrics_recovered']}/{summary['sz']['metrics_rechecks']}, "
+            f"sz_failed={sz_result['failed_count']}"
         )
         if exchange_failures:
             raise RuntimeError(
