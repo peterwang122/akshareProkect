@@ -13,6 +13,7 @@ import akshare as ak
 import pandas as pd
 import requests
 
+from akshare_project.core import official_daily
 from akshare_project.core.ak_scheduler_client import SchedulerContext
 from akshare_project.core.logging_utils import echo_and_log, get_logger
 from akshare_project.core.paths import get_state_path
@@ -971,6 +972,7 @@ class OfficialExchangeHttpClient:
         self.sleep_func = sleep_func
         self.session = requests.Session()
         self.session.trust_env = False
+        self.stats = {}
 
     def close(self):
         self.session.close()
@@ -978,20 +980,38 @@ class OfficialExchangeHttpClient:
     async def get_text(self, url, params=None, headers=None):
         last_error = None
         for attempt in range(1, self.max_attempts + 1):
+            key = url.rsplit("/", 1)[-1]
+            stats = self.stats.setdefault(key, {"attempts": 0, "retries": 0, "errors": 0,
+                                                "wait_ms": 0, "request_ms": 0})
+            before = time.perf_counter()
             await self.limiter.wait()
+            start = time.perf_counter()
+            stats["wait_ms"] += round((start - before) * 1000)
+            stats["attempts"] += 1
+            stats["retries"] += int(attempt > 1)
             try:
-                return await asyncio.to_thread(
-                    self._get_text_sync,
-                    url,
-                    params or {},
-                    headers or {},
-                )
+                try:
+                    text = await asyncio.to_thread(
+                        self._get_text_sync, url, params or {}, headers or {},
+                    )
+                finally:
+                    stats["request_ms"] += round((time.perf_counter() - start) * 1000)
+                head = text[:2048].lower()
+                if any(token in head for token in
+                       ("访问过于频繁", "请求过于频繁", "too many requests", "captcha", "访问受限")):
+                    stats["errors"] += 1
+                    self.limiter.stopped_reason = "exchange access challenge"
+                    raise RuntimeError(self.limiter.stopped_reason)
+                return text
             except requests.RequestException as exc:
+                stats["errors"] += 1
                 last_error = exc
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in (403, 429):
+                    self.limiter.stopped_reason = f"HTTP {status_code} Retry-After={exc.response.headers.get('Retry-After', '-')}"
+                    raise
                 retryable = (
                     isinstance(exc, (requests.Timeout, requests.ConnectionError))
-                    or status_code == 429
                     or (status_code is not None and status_code >= 500)
                 )
                 if not retryable:
@@ -1092,8 +1112,8 @@ def build_sse_official_row(stock_row, target_date, result_row):
         "circulating_market_value": circulating_market_value,
         "total_share_capital": total_share_capital,
         "circulating_share_capital": circulating_share_capital,
-        "pe_rate": (result_row or {}).get("PE_RATE"),
-        "turnover_rate": (result_row or {}).get("TO_RATE"),
+        "pe_rate": normalize_numeric((result_row or {}).get("PE_RATE")),
+        "turnover_rate": normalize_numeric((result_row or {}).get("TO_RATE")),
         "amplitude": (result_row or {}).get("SWING_RATE"),
         "data_source": SSE_OFFICIAL_DAILY_SOURCE,
         "raw_trading_json": result_row,
@@ -1204,8 +1224,8 @@ def build_szse_official_row(
         "circulating_market_value": multiply_metric(now_metrics.get("now_ltsz"), 100000000),
         "total_share_capital": multiply_metric(now_metrics.get("now_zgb"), 100000000),
         "circulating_share_capital": multiply_metric(now_metrics.get("now_ltgb"), 100000000),
-        "pe_rate": now_metrics.get("now_syl"),
-        "turnover_rate": now_metrics.get("now_hsl"),
+        "pe_rate": normalize_numeric(now_metrics.get("now_syl")),
+        "turnover_rate": normalize_numeric(now_metrics.get("now_hsl")),
         "amplitude": amplitude,
         "data_source": (
             SZSE_OFFICIAL_DAILY_SOURCE
@@ -1237,13 +1257,10 @@ async def fetch_sse_official_daily_row(client, stock_row, target_date):
     result_row = find_sse_daily_result(payload, target_date)
     if not result_row:
         return None, payload
-    return build_sse_official_row(stock_row, target_date, result_row), payload
-
-
-class SzseMetricsPending(ValueError):
-    def __init__(self, daily_row, metrics_date):
-        super().__init__(f"SZSE metrics latest date {metrics_date} precedes target {daily_row['trade_date']}")
-        self.daily_row = daily_row
+    row = build_sse_official_row(stock_row, target_date, result_row)
+    if not official_daily.complete(row, target_date):
+        raise ValueError("Invalid or mismatched SSE daily fields")
+    return row, payload
 
 
 async def fetch_szse_metrics(client, stock_code):
@@ -1255,138 +1272,137 @@ async def fetch_szse_metrics(client, stock_code):
     return parse_json_or_jsonp(metrics_text)
 
 
-async def fetch_szse_official_daily_row(client, stock_row, target_date):
-    stock_code = normalize_stock_code(stock_row.get("stock_code"))
-    history_text = await client.get_text(
+async def fetch_szse_price(client, stock_row, target_date):
+    code = normalize_stock_code(stock_row["stock_code"])
+    text = await client.get_text(
         SZSE_OFFICIAL_HISTORY_URL,
-        params={"cycleType": 32, "marketId": 1, "code": stock_code},
-        headers={"Referer": f"{SZSE_OFFICIAL_REFERER_URL}?code={stock_code}"},
+        params={"cycleType": 32, "marketId": 1, "code": code},
+        headers={"Referer": f"{SZSE_OFFICIAL_REFERER_URL}?code={code}"},
     )
-    history_payload = parse_json_or_jsonp(history_text)
-    daily_row = find_szse_daily_result(history_payload, target_date)
-    if not daily_row:
-        return None, history_payload, None
-
-    metrics_payload = await fetch_szse_metrics(client, stock_code)
-    metrics_date = parse_trade_date(metrics_payload.get("lastDate"))
-    target = parse_trade_date(target_date)
-    today = date.today()
-    if target == today and metrics_date and metrics_date < target:
-        raise SzseMetricsPending(daily_row, metrics_date)
-    return (
-        build_szse_official_row(
-            stock_row,
-            target_date,
-            daily_row,
-            metrics_payload,
-            allow_historical_metrics_fallback=bool(target and target < today),
-        ),
-        history_payload,
-        metrics_payload,
-    )
+    payload = parse_json_or_jsonp(text)
+    return find_szse_daily_result(payload, target_date)
 
 
 async def collect_exchange_official_rows(
-    exchange,
-    stock_rows,
-    target_date,
-    db_tools=None,
-    request_interval_seconds=None,
+    exchange, stock_rows, target_date, db_tools=None, request_interval_seconds=None,
 ):
+    """One market clock for the entire price pass, metrics pass and bounded recheck."""
     limiter = OfficialExchangeRateLimiter(official_request_interval(exchange, request_interval_seconds))
     client = OfficialExchangeHttpClient(exchange=exchange, limiter=limiter)
-    missing_codes = []
-    failed_items = []
-    latest_source_date = None
-    row_count = 0
-    upserted_count = 0
-    turnover_amount_count = 0
-    collected_codes = []
-    pending_metrics = []
-    metrics_recovered = 0
+    missing, failed, collected = [], [], []
+    waiting, rechecks = [], []
+    prices, writes, recovered, reused, repaired = 0, 0, 0, 0, 0
+    written_codes = set()
+    started = time.perf_counter()
+    write_seconds = 0.0
 
     async def save(row):
-        nonlocal upserted_count, row_count, turnover_amount_count
+        nonlocal writes, write_seconds
         if db_tools is not None:
-            upserted_count += await db_tools.upsert_stock_exchange_official_daily_data([row])
-        row_count += 1
-        collected_codes.append(normalize_prefixed_code(row.get("prefixed_code")))
-        if normalize_numeric(row.get("turnover_amount")) is not None:
-            turnover_amount_count += 1
+            before = time.perf_counter()
+            count = await db_tools.upsert_stock_exchange_official_daily_data([row])
+            if count != 1:
+                raise RuntimeError("official daily record was not committed")
+            written_codes.add(row["prefixed_code"])
+            writes += count
+            write_seconds += time.perf_counter() - before
+
+    def record_error(code, exc):
+        failed.append({"stock_code": code, "error": str(exc)[:240]})
+
+    async def finish_sz(stock_row, bar, payload):
+        row = build_szse_official_row(stock_row, target_date, bar, payload)
+        if not row or not official_daily.complete(row, target_date):
+            raise ValueError("SZSE metrics incomplete")
+        await save(row)
+        collected.append(row["prefixed_code"])
 
     try:
-        for index, stock_row in enumerate(stock_rows, start=1):
-            stock_code = normalize_stock_code(stock_row.get("stock_code"))
+        for index, stock_row in enumerate(stock_rows, 1):
+            if limiter.stopped_reason:
+                break
+            code = normalize_stock_code(stock_row.get("stock_code"))
             try:
                 if exchange == "SH":
-                    row, payload = await fetch_sse_official_daily_row(client, stock_row, target_date)
-                    for item in (payload or {}).get("result") or []:
-                        candidate_date = normalize_trade_date_text(item.get("TX_DATE"))
-                        if candidate_date and (latest_source_date is None or candidate_date > latest_source_date):
-                            latest_source_date = candidate_date
+                    row, _ = await fetch_sse_official_daily_row(client, stock_row, target_date)
+                    if not row:
+                        missing.append(code)
+                        continue
+                    await save(row)
+                    collected.append(row["prefixed_code"])
                 elif exchange == "SZ":
-                    row, history_payload, _metrics_payload = await fetch_szse_official_daily_row(client, stock_row, target_date)
-                    for raw in ((history_payload or {}).get("data") or {}).get("picupdata") or []:
-                        candidate = normalize_szse_history_row(raw)
-                        candidate_date = candidate.get("trade_date") if candidate else None
-                        if candidate_date and (latest_source_date is None or candidate_date > latest_source_date):
-                            latest_source_date = candidate_date
+                    prior = stock_row.get("_checkpoint")
+                    if prior and official_daily.has_price(prior, target_date):
+                        bar = normalize_szse_history_row(official_daily.unpack(prior["raw_trading_json"]))
+                        reused += 1
+                    else:
+                        bar = await fetch_szse_price(client, stock_row, target_date)
+                        if not bar:
+                            missing.append(code)
+                            continue
+                        price = build_szse_official_row(
+                            stock_row, target_date, bar, {}, allow_historical_metrics_fallback=True,
+                        )
+                        if not official_daily.has_price(price, target_date):
+                            raise ValueError("invalid SZSE target-day prices")
+                        price["raw_metrics_json"] = {"status": "metrics_pending", "target_date": target_date}
+                        await save(price)
+                    previous_metrics = official_daily.unpack((prior or {}).get("raw_metrics_json"))
+                    if official_daily.metrics_match(previous_metrics, target_date):
+                        # A parsed column may be missing even though the original payload is complete.
+                        await finish_sz(stock_row, bar, previous_metrics)
+                        repaired += 1
+                    else:
+                        waiting.append((stock_row, bar))
                 else:
                     raise ValueError(f"unsupported exchange: {exchange}")
-
-                if row:
-                    await save(row)
-                    if row_count % 100 == 0:
-                        LOGGER.info(
-                            "stock exchange official daily progress: "
-                            f"target_date={target_date}, exchange={exchange}, "
-                            f"rows={row_count}/{len(stock_rows)}, upserted={upserted_count}, "
-                            f"processed={index}, missing={len(missing_codes)}, failed={len(failed_items)}"
-                        )
-                else:
-                    missing_codes.append(stock_code)
-            except SzseMetricsPending as exc:
-                # Retain just the confirmed target-day bar, never the full history.
-                latest_source_date = max(latest_source_date or "", exc.daily_row["trade_date"])
-                if len(pending_metrics) < SZSE_METRICS_RECHECK_LIMIT:
-                    pending_metrics.append((stock_row, exc.daily_row))
-                else:
-                    failed_items.append({"stock_code": stock_code, "error": str(exc)})
+                prices += 1
+                if prices % 100 == 0:
+                    LOGGER.info("official %s price progress day=%s prices=%d/%d processed=%d failed=%d",
+                                exchange, target_date, prices, len(stock_rows), index, len(failed))
             except Exception as exc:
-                failed_items.append({"stock_code": stock_code, "error": str(exc)})
+                record_error(code, exc)
 
-        # Give late metrics the whole first pass to catch up. Never relax the date
-        # check on this second pass, including when the run crossed midnight.
-        for stock_row, daily_row in pending_metrics:
-            stock_code = normalize_stock_code(stock_row.get("stock_code"))
-            try:
-                metrics = await fetch_szse_metrics(client, stock_code)
-                row = build_szse_official_row(stock_row, target_date, daily_row, metrics)
-                if not row or not extract_szse_now_metrics(metrics):
-                    raise ValueError("SZSE metrics incomplete on recheck")
-                await save(row)
-                metrics_recovered += 1
-            except Exception as exc:
-                failed_items.append({"stock_code": stock_code, "error": str(exc)})
+        price_seconds = time.perf_counter() - started
+        LOGGER.info("official %s price pass day=%s prices=%d reused=%d elapsed=%.2f pending_metrics=%d",
+                    exchange, target_date, prices, reused, price_seconds, len(waiting))
+        for retry, batch in ((False, waiting), (True, rechecks)):
+            for index, (stock_row, bar) in enumerate(batch, 1):
+                if limiter.stopped_reason:
+                    break
+                code = stock_row["stock_code"]
+                try:
+                    payload = await fetch_szse_metrics(client, code)
+                    if not official_daily.metrics_match(payload, target_date):
+                        latest = official_daily.day_of(payload.get("lastDate"))
+                        if (not retry and target_date == date.today().isoformat() and latest
+                                and latest <= target_date and len(rechecks) < SZSE_METRICS_RECHECK_LIMIT):
+                            rechecks.append((stock_row, bar))
+                            continue
+                        raise ValueError(f"SZSE metrics incomplete or wrong date ({latest})")
+                    await finish_sz(stock_row, bar, payload)
+                    recovered += int(retry)
+                    if index % 100 == 0:
+                        LOGGER.info("official SZ metrics day=%s processed=%d/%d complete=%d failed=%d",
+                                    target_date, index, len(batch), len(collected), len(failed))
+                except Exception as exc:
+                    record_error(code, exc)
     finally:
         client.close()
 
-    return {
-        "exchange": exchange,
-        "target_count": len(stock_rows),
-        "row_count": row_count,
-        "upserted_count": upserted_count,
-        "turnover_amount_count": turnover_amount_count,
-        "collected_codes": collected_codes,
-        "metrics_rechecks": len(pending_metrics),
-        "metrics_recovered": metrics_recovered,
-        "stopped_reason": limiter.stopped_reason,
-        "missing_codes": missing_codes,
-        "missing_count": len(missing_codes),
-        "failed_items": failed_items,
-        "failed_count": len(failed_items),
-        "latest_source_date": latest_source_date,
+    result = {
+        "exchange": exchange, "target_count": len(stock_rows), "row_count": len(collected),
+        "upserted_count": len(written_codes), "write_count": writes, "turnover_amount_count": prices, "collected_codes": collected,
+        "metrics_rechecks": len(rechecks), "metrics_recovered": recovered,
+        "price_count": prices, "price_seconds": round(price_seconds, 3), "price_reused": reused,
+        "local_repairs": repaired, "write_seconds": round(write_seconds, 3),
+        "requests": getattr(client, "stats", {}),
+        "stopped_reason": limiter.stopped_reason, "missing_codes": missing, "missing_count": len(missing),
+        "failed_items": failed, "failed_count": len(failed), "latest_source_date": target_date if prices else None,
     }
+    LOGGER.info("official %s day=%s writes=%d db_seconds=%.3f requests=%s",
+                exchange, target_date, writes, write_seconds, result["requests"])
+    return result
 
 
 async def sync_stock_info_all(db_tools=None, force=False):
@@ -1505,188 +1521,134 @@ async def sync_daily(selected_codes=None, db_tools=None):
             await db_tools.close()
 
 
-async def sync_exchange_official_daily(selected_codes=None, db_tools=None, target_date=None, request_interval_seconds=None):
-    own_db = db_tools is None
-    db_tools = db_tools or DbTools()
-    if own_db:
-        await db_tools.init_pool()
-    started = time.perf_counter()
+async def sync_exchange_official_daily(selected_codes=None, db_tools=None, target_date=None,
+                                       request_interval_seconds=None, repair=False):
+    day = official_daily.day_of(target_date) if target_date is not None else date.today().isoformat()
+    if not day or day > date.today().isoformat() or (repair and not target_date):
+        raise ValueError("invalid official target_date")
+    if db_tools is not None:
+        return await _sync_official(db_tools, day, selected_codes, request_interval_seconds, repair)
+    db_tools = DbTools()
+    await db_tools.init_pool()
     try:
-        target_date_text = normalize_trade_date_text(target_date) or date.today().strftime("%Y-%m-%d")
-        await db_tools.ensure_stock_exchange_official_daily_table()
-        info_rows = await db_tools.get_all_stock_info_rows()
-        if not info_rows:
-            info_rows = await sync_stock_info_all(db_tools=db_tools, force=True)
-
-        sh_rows = get_target_official_stock_rows(info_rows, "SH", selected_codes=selected_codes)
-        sz_rows = get_target_official_stock_rows(info_rows, "SZ", selected_codes=selected_codes)
-        if not sh_rows and not sz_rows:
-            raise ValueError("stock_exchange_official_daily found no SH/SZ stock_info_all rows")
-
-        async def load_existing_coverage(exchange):
-            loader = getattr(
-                db_tools,
-                "get_stock_exchange_official_daily_coverage_by_date",
-                None,
-            )
-            if loader is None:
-                return {}
-            return await loader(target_date_text, exchange)
-
-        existing_sh, existing_sz = await asyncio.gather(
-            load_existing_coverage("SH"),
-            load_existing_coverage("SZ"),
-        )
-
-        def pending_rows(rows, existing_coverage):
-            return [
-                row
-                for row in rows
-                if not existing_coverage.get(
-                    normalize_prefixed_code(row.get("prefixed_code")),
-                    False,
-                )
-            ]
-
-        pending_sh_rows = pending_rows(sh_rows, existing_sh)
-        pending_sz_rows = pending_rows(sz_rows, existing_sz)
-        print(
-            "stock exchange official daily resume: "
-            f"target_date={target_date_text}, "
-            f"sh_existing={len(sh_rows) - len(pending_sh_rows)}, sh_pending={len(pending_sh_rows)}, "
-            f"sz_existing={len(sz_rows) - len(pending_sz_rows)}, sz_pending={len(pending_sz_rows)}"
-        )
-
-        sh_pending_result, sz_pending_result = await asyncio.gather(
-            collect_exchange_official_rows(
-                "SH",
-                pending_sh_rows,
-                target_date_text,
-                db_tools=db_tools,
-                request_interval_seconds=request_interval_seconds,
-            ),
-            collect_exchange_official_rows(
-                "SZ",
-                pending_sz_rows,
-                target_date_text,
-                db_tools=db_tools,
-                request_interval_seconds=request_interval_seconds,
-            ),
-        )
-        upserted = (
-            sh_pending_result["upserted_count"]
-            + sz_pending_result["upserted_count"]
-        )
-
-        def merge_resume_result(exchange, rows, existing_coverage, pending_result):
-            target_codes = {
-                normalize_prefixed_code(row.get("prefixed_code"))
-                for row in rows
-                if normalize_prefixed_code(row.get("prefixed_code"))
-            }
-            existing_codes = {
-                code
-                for code, is_complete in existing_coverage.items()
-                if is_complete and code in target_codes
-            }
-            collected_codes = {
-                normalize_prefixed_code(code)
-                for code in pending_result.get("collected_codes") or []
-                if normalize_prefixed_code(code) in target_codes
-            }
-            final_codes = existing_codes | collected_codes
-            missing_codes = sorted(
-                normalize_stock_code(code)
-                for code in target_codes - final_codes
-            )
-            return {
-                "exchange": exchange,
-                "target_count": len(rows),
-                "row_count": len(final_codes),
-                "upserted_count": pending_result["upserted_count"],
-                "turnover_amount_count": (
-                    len(existing_codes)
-                    + pending_result["turnover_amount_count"]
-                ),
-                "missing_codes": missing_codes,
-                "missing_count": len(missing_codes),
-                "failed_items": pending_result["failed_items"],
-                "failed_count": pending_result["failed_count"],
-                "latest_source_date": (
-                    pending_result.get("latest_source_date")
-                    or (target_date_text if existing_codes else None)
-                ),
-                "resumed_count": len(existing_codes),
-                "pending_count": pending_result["target_count"],
-            }
-
-        sh_result = merge_resume_result(
-            "SH", sh_rows, existing_sh, sh_pending_result
-        )
-        sz_result = merge_resume_result(
-            "SZ", sz_rows, existing_sz, sz_pending_result
-        )
-
-        exchange_failures = []
-        for result, pending in ((sh_result, sh_pending_result), (sz_result, sz_pending_result)):
-            if pending.get("stopped_reason"):
-                exchange_failures.append(f"{result['exchange']}采集暂停：{pending['stopped_reason']}")
-            elif result["target_count"] > 0 and result["row_count"] == 0:
-                exchange_failures.append(
-                    f"{result['exchange']}目标日{target_date_text}无数据"
-                    f"（源最新{result.get('latest_source_date') or '-'}，失败{result['failed_count']}，缺失{result['missing_count']}）"
-                )
-
-        summary = {
-            "target_date": target_date_text,
-            "upserted": upserted,
-            "sh": {
-                "target_count": sh_result["target_count"],
-                "row_count": sh_result["row_count"],
-                "missing_count": sh_result["missing_count"],
-                "failed_count": sh_result["failed_count"],
-                "turnover_amount_count": sh_result["turnover_amount_count"],
-                "latest_source_date": sh_result.get("latest_source_date"),
-                "resumed_count": sh_result["resumed_count"],
-                "pending_count": sh_result["pending_count"],
-                "missing_samples": sh_result["missing_codes"][:10],
-                "failed_samples": sh_result["failed_items"][:5],
-            },
-            "sz": {
-                "target_count": sz_result["target_count"],
-                "row_count": sz_result["row_count"],
-                "missing_count": sz_result["missing_count"],
-                "failed_count": sz_result["failed_count"],
-                "turnover_amount_count": sz_result["turnover_amount_count"],
-                "latest_source_date": sz_result.get("latest_source_date"),
-                "resumed_count": sz_result["resumed_count"],
-                "pending_count": sz_result["pending_count"],
-                "metrics_rechecks": sz_pending_result.get("metrics_rechecks", 0),
-                "metrics_recovered": sz_pending_result.get("metrics_recovered", 0),
-                "missing_samples": sz_result["missing_codes"][:10],
-                "failed_samples": sz_result["failed_items"][:5],
-            },
-            "turnover_amount_count": sh_result["turnover_amount_count"] + sz_result["turnover_amount_count"],
-            "duration_seconds": round(time.perf_counter() - started, 3),
-        }
-        print(
-            "stock exchange official daily finished: "
-            f"target_date={target_date_text}, upserted={upserted}, "
-            f"sh={sh_result['row_count']}/{sh_result['target_count']}, "
-            f"sz={sz_result['row_count']}/{sz_result['target_count']}, "
-            f"sz_metrics_recovered={summary['sz']['metrics_recovered']}/{summary['sz']['metrics_rechecks']}, "
-            f"sz_failed={sz_result['failed_count']}"
-        )
-        if exchange_failures:
-            raise RuntimeError(
-                "stock exchange official daily incomplete: "
-                + "；".join(exchange_failures)
-                + f"；summary={json.dumps(summary, ensure_ascii=False, default=str)}"
-            )
-        return summary
+        async with db_tools.official_daily_lock():
+            freeze = None if selected_codes else get_state_path(f"stock_official_{day}", suffix="json")
+            return await _sync_official(db_tools, day, selected_codes, request_interval_seconds, repair, freeze)
     finally:
-        if own_db:
-            await db_tools.close()
+        await db_tools.close()
+
+
+def _frozen_codes(path, day, info, repair):
+    # Keep the original membership through midnight. This file contains no quotes.
+    if not path:
+        return None
+    if path.exists():
+        record = json.loads(path.read_text(encoding="utf-8"))
+        codes = record["codes"]
+        if (record.get("day") != day or not isinstance(codes, list) or not codes
+                or not all(re.fullmatch(r"(?:sh|sz)[0-9]{6}", code) for code in codes)):
+            raise ValueError("invalid frozen official stock list")
+        return set(codes)
+    if repair or day != date.today().isoformat():
+        return set()
+    codes = {row["prefixed_code"] for market in ("SH", "SZ")
+             for row in get_target_official_stock_rows(info, market)}
+    if not all(any(code.startswith(market) for code in codes) for market in ("sh", "sz")):
+        raise ValueError("incomplete official stock list")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"day": day, "codes": sorted(codes)}), encoding="utf-8")
+    os.replace(tmp, path)
+    return codes
+
+
+async def _sync_official(db, day, selected_codes, interval, repair, freeze=None):
+    started = time.perf_counter()
+    await db.ensure_stock_exchange_official_daily_table()
+    markets = ("SH", "SZ")
+    info = await db.get_all_stock_info_rows()
+    if not info and not repair:
+        info = await sync_stock_info_all(db_tools=db, force=True)
+
+    frozen = _frozen_codes(freeze, day, info, repair)
+    load = getattr(db, "get_official_daily_records", None)
+    snapshot = getattr(db, "official_snapshot_codes", None)
+    expected = await snapshot(day) if snapshot else set()
+    records = {}
+    coverage = {}
+    targets = {}
+    for market in markets:
+        if load:
+            records[market] = await load(day, market)
+            coverage[market] = {code: official_daily.complete(row, day) for code, row in records[market].items()}
+        else:
+            records[market] = {}
+            probe = getattr(db, "get_stock_exchange_official_daily_coverage_by_date", None)
+            coverage[market] = await probe(day, market) if probe else {}
+        active = {code for code in expected if code.startswith(market.lower())}
+        if repair and not active:
+            raise RuntimeError(f"{day} {market} missing target-day snapshot, cannot infer historical universe")
+        rows = {row["prefixed_code"]: row for row in get_target_official_stock_rows(info, market)}
+        # Repair only dates/codes evidenced by the original snapshot or existing official rows.
+        # Never use today's constituents or prices to fill an older trading day.
+        if frozen is not None:
+            codes = {code for code in frozen if code.startswith(market.lower())} | active | set(records[market])
+        else:
+            codes = active | set(records[market]) if repair else set(rows) | active
+        if selected_codes:
+            selected = {normalize_stock_code(code) for code in selected_codes}
+            codes = {code for code in codes if code[2:] in selected}
+        targets[market] = {
+            code: dict(rows.get(code) or {"stock_code": code[2:], "prefixed_code": code,
+                                          "stock_name": records[market].get(code, {}).get("stock_name")},
+                       _checkpoint=records[market].get(code))
+            for code in sorted(codes)
+        }
+    if not any(targets.values()):
+        raise ValueError("stock_exchange_official_daily found no SH/SZ stock_info_all rows")
+
+    async def collect(market):
+        pending = [row for code, row in targets[market].items() if not coverage[market].get(code)]
+        LOGGER.info("official %s day=%s pending=%d/%d repair=%s", market, day, len(pending),
+                    len(targets[market]), repair)
+        return await collect_exchange_official_rows(market, pending, day, db_tools=db,
+                                                    request_interval_seconds=interval)
+
+    results = await asyncio.gather(*(collect(market) for market in markets))
+    summary = {"target_date": day, "status": "SUCCESS", "upserted": 0, "turnover_amount_count": 0}
+    for market, result in zip(markets, results):
+        codes = set(targets[market])
+        resumed = {code for code in codes if coverage[market].get(code)}
+        if load:
+            committed = await load(day, market)
+            done = {code for code in codes if code in committed and official_daily.complete(committed[code], day)}
+            prices = {code for code in codes if code in committed and official_daily.has_price(committed[code], day)}
+        else:
+            done = prices = resumed | set(result["collected_codes"])
+        missing = codes - done
+        unresolved = missing & (expected | prices | set(records[market]))
+        no_bar = missing - unresolved
+        market_summary = {
+            "target_count": len(codes), "row_count": len(done), "missing_count": len(missing),
+            "price_count": len(prices), "metrics_pending": len(prices - done),
+            "turnover_amount_count": len(prices), "latest_source_date": day if prices else None,
+            "resumed_count": len(resumed), "pending_count": len(codes - resumed),
+            "missing_samples": sorted(code[2:] for code in missing)[:10],
+            "failed_count": result["failed_count"], "failed_samples": result["failed_items"][:5],
+            "unverified_count": len(no_bar), "unresolved_count": len(unresolved),
+            "stopped_reason": result.get("stopped_reason"),
+        }
+        for key in ("price_reused", "local_repairs", "price_seconds", "write_seconds", "write_count", "requests",
+                    "metrics_rechecks", "metrics_recovered"):
+            if key in result:
+                market_summary[key] = result[key]
+        summary[market.lower()] = market_summary
+        summary["upserted"] += result["upserted_count"]
+        summary["turnover_amount_count"] += len(prices)
+        if unresolved or result["failed_count"] or result.get("stopped_reason") or (codes and not done):
+            summary["status"] = "PARTIAL"
+    summary["duration_seconds"] = round(time.perf_counter() - started, 3)
+    LOGGER.info("official daily finished %s", json.dumps(summary, ensure_ascii=False, default=str))
+    return summary
 
 
 async def _backfill_single_stock(db_tools, stock_row, stock_info_map, end_date, scheduler_context=None, semaphore=None):

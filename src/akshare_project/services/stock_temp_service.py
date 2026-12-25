@@ -678,6 +678,11 @@ class StockTempHandler(BaseHTTPRequestHandler):
             with context, track_service_request(route.task_name, daily=True):
                 if route.task_name in payload_task_names:
                     allowed_keys = {"target_date"}
+                    if route.task_name == "stock_exchange_official_daily":
+                        allowed_keys.add("repair")
+                        if type(payload.get("repair", False)) is not bool:
+                            self._send_json(400, {"status": "INVALID_REQUEST", "error": "invalid repair"})
+                            return
                     if route.task_name == "douyin_coze_emotion_daily":
                         allowed_keys.update({"keep_browser_open", "browser_close_at"})
                     unexpected_keys = sorted(set(payload) - allowed_keys)
@@ -696,6 +701,8 @@ class StockTempHandler(BaseHTTPRequestHandler):
                             keep_browser_open=payload.get("keep_browser_open", False),
                             browser_close_at=payload.get("browser_close_at"),
                         )
+                    elif route.task_name == "stock_exchange_official_daily" and payload.get("repair"):
+                        result = asyncio.run(route.handler(target_date=payload.get("target_date"), repair=True))
                     else:
                         result = asyncio.run(route.handler(target_date=payload.get("target_date")))
                 else:

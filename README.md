@@ -332,9 +332,10 @@ python ak_scheduler_service.py doctor 50
   - 完成后会刷新受影响日期的 `quant_index_dashboard_daily`
 - `python run.py stock exchange-official-daily [stock_code ...]`
   - 对应 FIT 18:30 的 `stock_exchange_official_daily`。沪深两市并行，每个市场只发一个在途请求。沪市请求间隔为 2 秒，深市行情和指标共用 1 秒间隔。服务启动前设置 `SZSE_OFFICIAL_INTERVAL_SECONDS=2` 可恢复原间隔，显式传入 `request_interval_seconds` 优先。
-  - 深市遇到 429、5xx、超时或连接错误时，之后 5 分钟的请求间隔至少为 2 秒。遵守 `Retry-After` 指定的秒数或 HTTP 日期。要求等待超过 120 秒，或将超出单市场 3 小时 50 分钟的请求预算时，停止对应市场的请求并报告失败，保留此前逐股写入的数据。
-  - 当日行情已到、指标日期明确早于目标日时，首轮结束后最多选取 128 只，复用当日行情并逐只复核一次指标。复核后仍未更新的股票及超限股票计入失败，绝不写入旧指标。重跑时按目标日期和股票代码跳过已完整入库的记录。
-  - `runtime/logs/stock.log` 的 `sz_metrics_recovered` 记录复核补齐数与复核数，`sz_failed` 记录深市最终失败数。任务回执中的 `sz.metrics_rechecks` 和 `sz.metrics_recovered` 可用于分别核验。
+  - 深市先保存全市场价格与成交额，再逐股补指标，最后复核最多 128 只当日指标滞后的股票。待补行标记为 `szse_official_daily_history_no_metrics`。指标必须与目标日一致。已有完整原始回包时直接修复解析缺失的列。
+  - 403、429 或验证码会停止该市场。超时、连接错误、5xx 仍执行退避，遵守 Retry-After。单市场预算 3 小时 50 分。两个阶段、重试和复核共用同一限速器。
+  - 全量任务在 `runtime/state/stock_official_YYYY-MM-DD.json` 保存当日名单。任务互斥使用 MySQL 命名锁。补采请求可传 `{"target_date":"YYYY-MM-DD","repair":true}`，仅使用原名单、目标日有成交的快照代码和已落库官网代码，绝不从快照填官网字段。
+  - 回执按市场记录 `price_count`、`row_count`（指标齐全）、`metrics_pending`、`local_repairs`、`price_seconds`、`write_seconds` 和各端点请求统计。缺少成交证据的代码单列为 `unverified_count`，有缺口或发生异常时检查内层 `status` 和 `stopped_reason`。
 - `python run.py stock backfill [stock_code ...]`
   - 先同步 `stock_info_all`
   - 再用 `stock_zh_a_spot` 获取当前股票池

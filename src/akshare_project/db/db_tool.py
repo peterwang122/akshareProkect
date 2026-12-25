@@ -1,11 +1,13 @@
 import json
 import math
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 import aiomysql
 
+from akshare_project.core import official_daily
 from akshare_project.db.config import load_db_info
 
 
@@ -1847,6 +1849,16 @@ class DbTools:
         if not sanitized_rows:
             return 0
 
+        # Never let a later history-only write erase verified target-day metrics.
+        for row in sanitized_rows:
+            if row["exchange"] == "SZ":
+                if not official_daily.has_price(row, row["trade_date"]):
+                    raise ValueError("Invalid SZSE price evidence")
+                if row["data_source"] == official_daily.PENDING_SOURCE:
+                    for key in (*official_daily.METRICS, "pe_rate"):
+                        row[key] = None
+                elif not official_daily.complete(row, row["trade_date"]):
+                    raise ValueError("Incomplete SZSE evidence")
         deduped = {}
         for row in sanitized_rows:
             deduped[(row['exchange'], row['prefixed_code'], row['trade_date'])] = row
@@ -1923,64 +1935,78 @@ class DbTools:
                     price_change_rate = VALUES(price_change_rate),
                     volume = VALUES(volume),
                     turnover_amount = VALUES(turnover_amount),
-                    total_market_value = VALUES(total_market_value),
-                    circulating_market_value = VALUES(circulating_market_value),
-                    total_share_capital = VALUES(total_share_capital),
-                    circulating_share_capital = VALUES(circulating_share_capital),
-                    pe_rate = VALUES(pe_rate),
-                    turnover_rate = VALUES(turnover_rate),
+                    total_market_value = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        total_market_value, VALUES(total_market_value)),
+                    circulating_market_value = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        circulating_market_value, VALUES(circulating_market_value)),
+                    total_share_capital = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        total_share_capital, VALUES(total_share_capital)),
+                    circulating_share_capital = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        circulating_share_capital, VALUES(circulating_share_capital)),
+                    pe_rate = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        pe_rate, VALUES(pe_rate)),
+                    turnover_rate = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        turnover_rate, VALUES(turnover_rate)),
                     amplitude = VALUES(amplitude),
-                    data_source = VALUES(data_source),
+                    data_source = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        data_source, VALUES(data_source)),
                     raw_trading_json = VALUES(raw_trading_json),
-                    raw_metrics_json = VALUES(raw_metrics_json),
+                    raw_metrics_json = IF(VALUES(data_source) = 'szse_official_daily_history_no_metrics',
+                        raw_metrics_json, VALUES(raw_metrics_json)),
                     updated_at = CURRENT_TIMESTAMP
                 """
                 await cursor.executemany(query, values)
                 await conn.commit()
                 return len(sanitized_rows)
 
-    async def get_stock_exchange_official_daily_coverage_by_date(
-        self,
-        trade_date,
-        exchange,
-    ):
+    @asynccontextmanager
+    async def official_daily_lock(self):
+        # Also guards against an HTTP client retry while the first server thread is alive.
+        async with self.pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("SELECT GET_LOCK('akshare:stock-official', 0)")
+                if (await cursor.fetchone())[0] != 1:
+                    raise RuntimeError("stock exchange official collector already running")
+                try:
+                    yield
+                finally:
+                    await cursor.execute("SELECT RELEASE_LOCK('akshare:stock-official')")
+
+    async def get_official_daily_records(self, trade_date, exchange):
         if self.pool is None:
             await self.init_pool()
         await self.ensure_stock_exchange_official_daily_table()
+        async with self.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                await cursor.execute("""
+                    SELECT exchange, stock_code, prefixed_code, stock_name, trade_date,
+                           open_price, high_price, low_price, close_price, volume, turnover_amount,
+                           total_market_value, circulating_market_value, total_share_capital,
+                           circulating_share_capital, pe_rate, turnover_rate, data_source,
+                           raw_trading_json, raw_metrics_json
+                    FROM stock_exchange_official_daily_data
+                    WHERE trade_date=%s AND exchange=%s
+                """, (trade_date, exchange))
+                return {row["prefixed_code"].lower(): row for row in await cursor.fetchall()}
 
-        normalized_trade_date = str(trade_date or '').split(' ')[0].strip()
-        normalized_exchange = str(exchange or '').strip().upper()
-        if not normalized_trade_date or normalized_exchange not in {'SH', 'SZ'}:
+    async def get_stock_exchange_official_daily_coverage_by_date(self, trade_date, exchange):
+        day = official_daily.day_of(trade_date)
+        market = str(exchange).strip().upper()
+        if not day or market not in ("SH", "SZ"):
             return {}
+        records = await self.get_official_daily_records(day, market)
+        return {code: official_daily.complete(row, day) for code, row in records.items()}
 
-        query = """
-        SELECT
-            prefixed_code,
-            CASE
-                WHEN close_price IS NOT NULL
-                 AND turnover_amount IS NOT NULL
-                 AND raw_trading_json IS NOT NULL
-                 AND raw_metrics_json IS NOT NULL
-                THEN 1 ELSE 0
-            END AS is_complete
-        FROM stock_exchange_official_daily_data
-        WHERE trade_date = %s
-          AND exchange = %s
-        ORDER BY prefixed_code ASC
-        """
-
+    async def official_snapshot_codes(self, day):
+        # A positive snapshot identifies an expected security, never its official values.
         async with self.pool.acquire() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(
-                    query,
-                    (normalized_trade_date, normalized_exchange),
-                )
-                rows = await cursor.fetchall()
-                return {
-                    str(row[0]).strip().lower(): bool(row[1])
-                    for row in rows
-                    if row and row[0]
-                }
+                await cursor.execute("""
+                    SELECT prefixed_code FROM stock_daily_data
+                    WHERE trade_date=%s AND data_source='stock_zh_a_spot' AND turnover_amount>0
+                    AND prefixed_code REGEXP '^(sh(60|68)|sz(00|30))[0-9]{4}$'
+                """, (day,))
+                return {code.lower() for (code,) in await cursor.fetchall()}
 
     async def get_stock_daily_prefixed_codes_by_date(self, trade_date):
         if self.pool is None:
