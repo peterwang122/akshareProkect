@@ -331,11 +331,13 @@ python ak_scheduler_service.py doctor 50
   - 不会在 `daily` 链路中逐股调用 `stock_zh_a_hist_tx`
   - 完成后会刷新受影响日期的 `quant_index_dashboard_daily`
 - `python run.py stock exchange-official-daily [stock_code ...]`
-  - 对应 FIT 18:30 的 `stock_exchange_official_daily`。沪深两市并行，每个市场只发一个在途请求。沪市请求间隔为 2 秒，深市行情和指标共用 1 秒间隔。服务启动前设置 `SZSE_OFFICIAL_INTERVAL_SECONDS=2` 可恢复原间隔，显式传入 `request_interval_seconds` 优先。
+  - 对应 FIT 18:30 的 `stock_exchange_official_daily`。常规配置下两市并行，单市场仅一个在途请求，沪市间隔 2 秒，深市行情与指标共用 1 秒间隔。设 `SZSE_OFFICIAL_INTERVAL_SECONDS=2` 可恢复原间隔，显式 `request_interval_seconds` 优先。
+  - 一次性配置放在本机 `runtime/state/stock_official_rate.json`。格式示例为 `{"trade_date":"YYYY-MM-DD","SH":{"rps":1,"workers":1},"SZ":{"rps":1,"workers":1}}`。仅对应日期的 FIT 18:30 全量定时任务传 `scheduled=true`。采集服务在数据库锁内确认上海日期、时间和未使用状态，原子创建同日 `.used` 标记。重启、手动任务、回补或其他交易日均使用常规配置。缺失或无效配置也沿用常规配置。可从服务 `/health` 的 `official_rate_profile` 查看本地配置及使用标记。
+  - 每市场通过共用时钟均匀分发，重试和复核仍计入额度。两市合计最多每秒 20 次、6 个在途请求。这是程序限制，实际可用频率取决于数据源。每个工作协程独占一个可复用的 HTTP 会话，每只股票立即提交，价格阶段完成后才开始指标请求。HTTP 请求不能直接指定速率或并发数。
   - 深市先保存全市场价格与成交额，再逐股补指标，最后复核最多 128 只当日指标滞后的股票。待补行标记为 `szse_official_daily_history_no_metrics`。指标必须与目标日一致。已有完整原始回包时直接修复解析缺失的列。
-  - 403、429 或验证码会停止该市场。超时、连接错误、5xx 仍执行退避，遵守 Retry-After。单市场预算 3 小时 50 分。两个阶段、重试和复核共用同一限速器。
+  - 401、403、429、验证码、显式额度耗尽或连续三次传输及服务端故障会停止该市场的新请求。超时、连接错误或 5xx 时执行退避，提速期间降低频率 5 分钟。遵守 Retry-After，等待超过 120 秒则停发。单市场预算 3 小时 50 分。两个阶段、重试和复核共用同一限速器。
   - 全量任务在 `runtime/state/stock_official_YYYY-MM-DD.json` 保存当日名单。任务互斥使用 MySQL 命名锁。补采请求可传 `{"target_date":"YYYY-MM-DD","repair":true}`，仅使用原名单、目标日有成交的快照代码和已落库官网代码，绝不从快照填官网字段。
-  - 回执按市场记录 `price_count`、`row_count`（指标齐全）、`metrics_pending`、`local_repairs`、`price_seconds`、`write_seconds` 和各端点请求统计。缺少成交证据的代码单列为 `unverified_count`，有缺口或发生异常时检查内层 `status` 和 `stopped_reason`。
+  - 回执按市场记录 `price_count`、`row_count`（指标齐全）、`metrics_pending`、`local_repairs`、`price_seconds`、`write_seconds` 和各端点请求统计。`pacing` 给出每秒上限、滑动一秒的请求启动峰值、降速次数和用时。`requests` 按接口统计 HTTP 状态、耗时分位数、重试、额度头及等待时间。并发请求的等待时间可重叠，不能直接相加估算总耗时。缺少成交证据的代码单列为 `unverified_count`，有缺口或发生异常时检查内层 `status` 和 `stopped_reason`。
 - `python run.py stock backfill [stock_code ...]`
   - 先同步 `stock_info_all`
   - 再用 `stock_zh_a_spot` 获取当前股票池

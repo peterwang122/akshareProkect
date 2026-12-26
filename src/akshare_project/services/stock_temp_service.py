@@ -33,6 +33,7 @@ from akshare_project.collectors import (
     risk_free_rate,
     stock,
 )
+from akshare_project.core import official_pacing
 from akshare_project.core.logging_utils import echo_and_log, get_logger
 from akshare_project.core.network import without_proxy_env
 from akshare_project.core.paths import ensure_runtime_layout, get_config_dir
@@ -185,6 +186,7 @@ def build_health_payload():
         "host": config["host"],
         "port": config["port"],
         "thread": threading.current_thread().name,
+        "official_rate_profile": official_pacing.profile_status(),
         "active_request_count": len(active_requests),
         "active_requests": active_requests,
         "active_daily_request_count": len(active_daily_requests),
@@ -679,9 +681,12 @@ class StockTempHandler(BaseHTTPRequestHandler):
                 if route.task_name in payload_task_names:
                     allowed_keys = {"target_date"}
                     if route.task_name == "stock_exchange_official_daily":
-                        allowed_keys.add("repair")
-                        if type(payload.get("repair", False)) is not bool:
-                            self._send_json(400, {"status": "INVALID_REQUEST", "error": "invalid repair"})
+                        flags = ("repair", "scheduled")
+                        allowed_keys.update(flags)
+                        if (any(type(payload.get(key, False)) is not bool for key in flags)
+                                or (payload.get("repair") and payload.get("scheduled"))
+                                or (any(payload.get(key) for key in flags) and not payload.get("target_date"))):
+                            self._send_json(400, {"status": "INVALID_REQUEST", "error": "invalid official mode"})
                             return
                     if route.task_name == "douyin_coze_emotion_daily":
                         allowed_keys.update({"keep_browser_open", "browser_close_at"})
@@ -701,8 +706,8 @@ class StockTempHandler(BaseHTTPRequestHandler):
                             keep_browser_open=payload.get("keep_browser_open", False),
                             browser_close_at=payload.get("browser_close_at"),
                         )
-                    elif route.task_name == "stock_exchange_official_daily" and payload.get("repair"):
-                        result = asyncio.run(route.handler(target_date=payload.get("target_date"), repair=True))
+                    elif route.task_name == "stock_exchange_official_daily":
+                        result = asyncio.run(route.handler(**payload))
                     else:
                         result = asyncio.run(route.handler(target_date=payload.get("target_date")))
                 else:

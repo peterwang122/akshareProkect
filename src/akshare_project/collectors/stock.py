@@ -13,7 +13,7 @@ import akshare as ak
 import pandas as pd
 import requests
 
-from akshare_project.core import official_daily
+from akshare_project.core import official_daily, official_pacing
 from akshare_project.core.ak_scheduler_client import SchedulerContext
 from akshare_project.core.logging_utils import echo_and_log, get_logger
 from akshare_project.core.paths import get_state_path
@@ -925,29 +925,45 @@ class OfficialExchangeRateLimiter:
         self._slow_until = 0.0
         self._deadline = self.monotonic_func() + OFFICIAL_REQUEST_BUDGET_SECONDS
         self.stopped_reason = None
+        self.stats = official_pacing.RequestStats()
+        self.slowdowns = 0
+        self.transient_errors = 0
+
+    def stop(self, reason):
+        if not self.stopped_reason:
+            self.stopped_reason = reason
+            LOGGER.warning("official request queue stopped: %s", reason)
+
+    def defer(self, seconds):
+        if seconds > 120:
+            self.stop("Retry-After exceeds 120s")
+        elif seconds > 0:
+            self._next_allowed_at = max(self._next_allowed_at, self.monotonic_func() + seconds)
 
     def on_transient_error(self, retry_after, *, slow_down):
-        now = self.monotonic_func()
-        if retry_after > 120:
-            # Never retry earlier than the exchange requested, even for the next code.
-            self.stopped_reason = "Retry-After exceeds 120s"
+        self.transient_errors += 1
+        if self.transient_errors >= 3:
+            self.stop("three consecutive transport or server failures")
             return
         if slow_down and self.interval_seconds < OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS:
-            self._slow_until = now + 300
+            self._slow_until = self.monotonic_func() + 300
+            self.slowdowns += 1
             retry_after = max(retry_after, OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS)
-        self._next_allowed_at = max(self._next_allowed_at, now + retry_after)
+        self.defer(retry_after)
 
     async def wait(self):
         async with self._lock:
-            now = self.monotonic_func()
-            if max(now, self._next_allowed_at) >= self._deadline:
-                self.stopped_reason = "official request time budget exhausted"
-            if self.stopped_reason:
-                raise TimeoutError(self.stopped_reason)
-            sleep_seconds = self._next_allowed_at - now
-            if sleep_seconds > 0:
-                await self.sleep_func(sleep_seconds)
+            while True:
                 now = self.monotonic_func()
+                if max(now, self._next_allowed_at) >= self._deadline:
+                    self.stop("official request time budget exhausted")
+                if self.stopped_reason:
+                    raise TimeoutError(self.stopped_reason)
+                if now >= self._next_allowed_at:
+                    break
+                # Another in-flight request may have extended a cooldown or stopped this
+                # market during the sleep. Recheck before handing out any new permit.
+                await self.sleep_func(min(2.0, self._next_allowed_at - now))
             interval = self.interval_seconds
             if now < self._slow_until:
                 interval = max(interval, OFFICIAL_EXCHANGE_REQUEST_INTERVAL_SECONDS)
@@ -972,61 +988,67 @@ class OfficialExchangeHttpClient:
         self.sleep_func = sleep_func
         self.session = requests.Session()
         self.session.trust_env = False
-        self.stats = {}
 
     def close(self):
         self.session.close()
 
+    async def _request(self, url, params, headers):
+        # A cancelled coroutine cannot interrupt a blocking socket. Drain its thread before
+        # closing this worker's session or releasing the database lock.
+        work = asyncio.create_task(asyncio.to_thread(self._get_text_sync, url, params, headers))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.gather(work, return_exceptions=True)
+            raise
+
     async def get_text(self, url, params=None, headers=None):
-        last_error = None
         for attempt in range(1, self.max_attempts + 1):
-            key = url.rsplit("/", 1)[-1]
-            stats = self.stats.setdefault(key, {"attempts": 0, "retries": 0, "errors": 0,
-                                                "wait_ms": 0, "request_ms": 0})
             before = time.perf_counter()
             await self.limiter.wait()
             start = time.perf_counter()
-            stats["wait_ms"] += round((start - before) * 1000)
-            stats["attempts"] += 1
-            stats["retries"] += int(attempt > 1)
+            stats = self.limiter.stats.begin(url, start, start - before, attempt > 1)
+            status, quota, retry = None, {}, False
             try:
-                try:
-                    text = await asyncio.to_thread(
-                        self._get_text_sync, url, params or {}, headers or {},
-                    )
-                finally:
-                    stats["request_ms"] += round((time.perf_counter() - start) * 1000)
+                result = await self._request(url, params or {}, headers or {})
+                if isinstance(result, str):
+                    text, status = result, 200
+                else:
+                    text, status, quota = result
+                self.limiter.transient_errors = 0
+                self.limiter.defer(retry_after_seconds(quota.get("retry-after")))
+                if official_pacing.exhausted(quota):
+                    self.limiter.stop("exchange quota exhausted")
                 head = text[:2048].lower()
-                if any(token in head for token in
-                       ("访问过于频繁", "请求过于频繁", "too many requests", "captcha", "访问受限")):
+                if (300 <= status < 400 or head.lstrip().startswith(("<html", "<!doctype html"))
+                        or any(token in head for token in (
+                            "访问过于频繁", "请求过于频繁", "too many requests", "captcha", "访问受限"))):
                     stats["errors"] += 1
-                    self.limiter.stopped_reason = "exchange access challenge"
+                    self.limiter.stop(f"exchange access challenge (HTTP {status})")
                     raise RuntimeError(self.limiter.stopped_reason)
                 return text
             except requests.RequestException as exc:
                 stats["errors"] += 1
-                last_error = exc
-                status_code = getattr(getattr(exc, "response", None), "status_code", None)
-                if status_code in (403, 429):
-                    self.limiter.stopped_reason = f"HTTP {status_code} Retry-After={exc.response.headers.get('Retry-After', '-')}"
+                status = getattr(exc.response, "status_code", None)
+                quota = official_pacing.quota_headers(getattr(exc.response, "headers", {}))
+                if status in (401, 403, 429) or official_pacing.exhausted(quota):
+                    self.limiter.stop(f"HTTP {status} Retry-After={quota.get('retry-after', '-')}")
                     raise
-                retryable = (
-                    isinstance(exc, (requests.Timeout, requests.ConnectionError))
-                    or (status_code is not None and status_code >= 500)
-                )
-                if not retryable:
+                delay = retry_after_seconds(quota.get("retry-after"))
+                retry = (isinstance(exc, (requests.Timeout, requests.ConnectionError))
+                         or (status is not None and status >= 500))
+                if not retry:
+                    self.limiter.defer(delay)
                     raise
-                headers_received = getattr(exc.response, "headers", {})
                 self.limiter.on_transient_error(
-                    retry_after_seconds(headers_received.get("Retry-After")),
-                    slow_down=self.exchange == "SZ",
+                    delay, slow_down=self.exchange == "SZ" or 0 < self.limiter.interval_seconds < 1,
                 )
                 if self.limiter.stopped_reason or attempt >= self.max_attempts:
                     raise
-                await self.sleep_func(
-                    min(8.0, self.retry_backoff_seconds * (2 ** (attempt - 1)))
-                )
-        raise last_error
+            finally:
+                self.limiter.stats.finish(stats, start, time.perf_counter(), status, quota)
+            if retry:
+                await self.sleep_func(min(8.0, self.retry_backoff_seconds * (2 ** (attempt - 1))))
 
     def _get_text_sync(self, url, params, headers):
         request_headers = dict(OFFICIAL_HTTP_HEADERS)
@@ -1036,10 +1058,11 @@ class OfficialExchangeHttpClient:
             params=params,
             headers=request_headers,
             timeout=self.timeout,
+            allow_redirects=False,
             proxies={"http": None, "https": None},
         )
         response.raise_for_status()
-        return response.text
+        return response.text, response.status_code, official_pacing.quota_headers(response.headers)
 
 
 def parse_json_or_jsonp(text):
@@ -1283,12 +1306,35 @@ async def fetch_szse_price(client, stock_row, target_date):
     return find_szse_daily_result(payload, target_date)
 
 
+async def _run_official_phase(clients, limiter, rows, process):
+    """Bound the outstanding work to the worker count, with one Session per worker."""
+    iterator = enumerate(rows, 1)
+
+    async def worker(client):
+        while not limiter.stopped_reason:
+            item = next(iterator, None)
+            if item is None:
+                return
+            await process(client, *item)
+
+    tasks = [asyncio.create_task(worker(client)) for client in clients]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 async def collect_exchange_official_rows(
-    exchange, stock_rows, target_date, db_tools=None, request_interval_seconds=None,
+    exchange, stock_rows, target_date, db_tools=None, request_interval_seconds=None, *, plan=None,
 ):
     """One market clock for the entire price pass, metrics pass and bounded recheck."""
-    limiter = OfficialExchangeRateLimiter(official_request_interval(exchange, request_interval_seconds))
-    client = OfficialExchangeHttpClient(exchange=exchange, limiter=limiter)
+    interval = 1.0 / plan["rps"] if plan else official_request_interval(exchange, request_interval_seconds)
+    workers = plan["workers"] if plan else 1
+    limiter = OfficialExchangeRateLimiter(interval)
+    clients = [OfficialExchangeHttpClient(exchange=exchange, limiter=limiter) for _ in range(workers)]
     missing, failed, collected = [], [], []
     waiting, rechecks = [], []
     prices, writes, recovered, reused, repaired = 0, 0, 0, 0, 0
@@ -1317,78 +1363,83 @@ async def collect_exchange_official_rows(
         await save(row)
         collected.append(row["prefixed_code"])
 
-    try:
-        for index, stock_row in enumerate(stock_rows, 1):
-            if limiter.stopped_reason:
-                break
-            code = normalize_stock_code(stock_row.get("stock_code"))
-            try:
-                if exchange == "SH":
-                    row, _ = await fetch_sse_official_daily_row(client, stock_row, target_date)
-                    if not row:
-                        missing.append(code)
-                        continue
-                    await save(row)
-                    collected.append(row["prefixed_code"])
-                elif exchange == "SZ":
-                    prior = stock_row.get("_checkpoint")
-                    if prior and official_daily.has_price(prior, target_date):
-                        bar = normalize_szse_history_row(official_daily.unpack(prior["raw_trading_json"]))
-                        reused += 1
-                    else:
-                        bar = await fetch_szse_price(client, stock_row, target_date)
-                        if not bar:
-                            missing.append(code)
-                            continue
-                        price = build_szse_official_row(
-                            stock_row, target_date, bar, {}, allow_historical_metrics_fallback=True,
-                        )
-                        if not official_daily.has_price(price, target_date):
-                            raise ValueError("invalid SZSE target-day prices")
-                        price["raw_metrics_json"] = {"status": "metrics_pending", "target_date": target_date}
-                        await save(price)
-                    previous_metrics = official_daily.unpack((prior or {}).get("raw_metrics_json"))
-                    if official_daily.metrics_match(previous_metrics, target_date):
-                        # A parsed column may be missing even though the original payload is complete.
-                        await finish_sz(stock_row, bar, previous_metrics)
-                        repaired += 1
-                    else:
-                        waiting.append((stock_row, bar))
+    async def price_for(client, index, stock_row):
+        nonlocal prices, reused, repaired
+        code = normalize_stock_code(stock_row.get("stock_code"))
+        try:
+            if exchange == "SH":
+                row, _ = await fetch_sse_official_daily_row(client, stock_row, target_date)
+                if not row:
+                    missing.append(code)
+                    return
+                await save(row)
+                collected.append(row["prefixed_code"])
+            elif exchange == "SZ":
+                prior = stock_row.get("_checkpoint")
+                if prior and official_daily.has_price(prior, target_date):
+                    bar = normalize_szse_history_row(official_daily.unpack(prior["raw_trading_json"]))
+                    reused += 1
                 else:
-                    raise ValueError(f"unsupported exchange: {exchange}")
-                prices += 1
-                if prices % 100 == 0:
-                    LOGGER.info("official %s price progress day=%s prices=%d/%d processed=%d failed=%d",
-                                exchange, target_date, prices, len(stock_rows), index, len(failed))
-            except Exception as exc:
-                record_error(code, exc)
+                    bar = await fetch_szse_price(client, stock_row, target_date)
+                    if not bar:
+                        missing.append(code)
+                        return
+                    price = build_szse_official_row(
+                        stock_row, target_date, bar, {}, allow_historical_metrics_fallback=True,
+                    )
+                    if not official_daily.has_price(price, target_date):
+                        raise ValueError("invalid SZSE target-day prices")
+                    price["raw_metrics_json"] = {"status": "metrics_pending", "target_date": target_date}
+                    await save(price)
+                previous_metrics = official_daily.unpack((prior or {}).get("raw_metrics_json"))
+                if official_daily.metrics_match(previous_metrics, target_date):
+                    # A parsed column may be missing even though the original payload is complete.
+                    await finish_sz(stock_row, bar, previous_metrics)
+                    repaired += 1
+                else:
+                    waiting.append((stock_row, bar))
+            else:
+                raise ValueError(f"unsupported exchange: {exchange}")
+            prices += 1
+            if prices % 100 == 0:
+                LOGGER.info("official %s price progress day=%s prices=%d/%d processed=%d failed=%d",
+                            exchange, target_date, prices, len(stock_rows), index, len(failed))
+        except Exception as exc:
+            record_error(code, exc)
 
+    async def metrics_for(client, index, item):
+        nonlocal recovered
+        stock_row, bar = item
+        code = stock_row["stock_code"]
+        try:
+            payload = await fetch_szse_metrics(client, code)
+            if not official_daily.metrics_match(payload, target_date):
+                latest = official_daily.day_of(payload.get("lastDate"))
+                if (not retry and target_date == date.today().isoformat() and latest
+                        and latest <= target_date and len(rechecks) < SZSE_METRICS_RECHECK_LIMIT):
+                    rechecks.append((stock_row, bar))
+                    return
+                raise ValueError(f"SZSE metrics incomplete or wrong date ({latest})")
+            await finish_sz(stock_row, bar, payload)
+            recovered += int(retry)
+            if index % 100 == 0:
+                LOGGER.info("official SZ metrics day=%s processed=%d/%d complete=%d failed=%d",
+                            target_date, index, len(batch), len(collected), len(failed))
+        except Exception as exc:
+            record_error(code, exc)
+
+    try:
+        await _run_official_phase(clients, limiter, stock_rows, price_for)
         price_seconds = time.perf_counter() - started
         LOGGER.info("official %s price pass day=%s prices=%d reused=%d elapsed=%.2f pending_metrics=%d",
                     exchange, target_date, prices, reused, price_seconds, len(waiting))
+        # A barrier between phases prevents metric updates racing uncommitted prices.
         for retry, batch in ((False, waiting), (True, rechecks)):
-            for index, (stock_row, bar) in enumerate(batch, 1):
-                if limiter.stopped_reason:
-                    break
-                code = stock_row["stock_code"]
-                try:
-                    payload = await fetch_szse_metrics(client, code)
-                    if not official_daily.metrics_match(payload, target_date):
-                        latest = official_daily.day_of(payload.get("lastDate"))
-                        if (not retry and target_date == date.today().isoformat() and latest
-                                and latest <= target_date and len(rechecks) < SZSE_METRICS_RECHECK_LIMIT):
-                            rechecks.append((stock_row, bar))
-                            continue
-                        raise ValueError(f"SZSE metrics incomplete or wrong date ({latest})")
-                    await finish_sz(stock_row, bar, payload)
-                    recovered += int(retry)
-                    if index % 100 == 0:
-                        LOGGER.info("official SZ metrics day=%s processed=%d/%d complete=%d failed=%d",
-                                    target_date, index, len(batch), len(collected), len(failed))
-                except Exception as exc:
-                    record_error(code, exc)
+            if batch and not limiter.stopped_reason:
+                await _run_official_phase(clients, limiter, batch, metrics_for)
     finally:
-        client.close()
+        for client in clients:
+            client.close()
 
     result = {
         "exchange": exchange, "target_count": len(stock_rows), "row_count": len(collected),
@@ -1396,7 +1447,10 @@ async def collect_exchange_official_rows(
         "metrics_rechecks": len(rechecks), "metrics_recovered": recovered,
         "price_count": prices, "price_seconds": round(price_seconds, 3), "price_reused": reused,
         "local_repairs": repaired, "write_seconds": round(write_seconds, 3),
-        "requests": getattr(client, "stats", {}),
+        "requests": limiter.stats.summary(),
+        "pacing": {"rps_cap": round(1 / interval, 3) if interval else None,
+                   "workers": workers, "peak_1s": limiter.stats.window.peak,
+                   "slowdowns": limiter.slowdowns, "elapsed_s": round(time.perf_counter() - started, 3)},
         "stopped_reason": limiter.stopped_reason, "missing_codes": missing, "missing_count": len(missing),
         "failed_items": failed, "failed_count": len(failed), "latest_source_date": target_date if prices else None,
     }
@@ -1522,7 +1576,7 @@ async def sync_daily(selected_codes=None, db_tools=None):
 
 
 async def sync_exchange_official_daily(selected_codes=None, db_tools=None, target_date=None,
-                                       request_interval_seconds=None, repair=False):
+                                       request_interval_seconds=None, repair=False, *, scheduled=False):
     day = official_daily.day_of(target_date) if target_date is not None else date.today().isoformat()
     if not day or day > date.today().isoformat() or (repair and not target_date):
         raise ValueError("invalid official target_date")
@@ -1533,7 +1587,10 @@ async def sync_exchange_official_daily(selected_codes=None, db_tools=None, targe
     try:
         async with db_tools.official_daily_lock():
             freeze = None if selected_codes else get_state_path(f"stock_official_{day}", suffix="json")
-            return await _sync_official(db_tools, day, selected_codes, request_interval_seconds, repair, freeze)
+            profile = None
+            if scheduled and target_date and not repair and not selected_codes and request_interval_seconds is None:
+                profile = official_pacing.claim_profile(day)
+            return await _sync_official(db_tools, day, selected_codes, request_interval_seconds, repair, freeze, profile)
     finally:
         await db_tools.close()
 
@@ -1561,7 +1618,7 @@ def _frozen_codes(path, day, info, repair):
     return codes
 
 
-async def _sync_official(db, day, selected_codes, interval, repair, freeze=None):
+async def _sync_official(db, day, selected_codes, interval, repair, freeze=None, profile=None):
     started = time.perf_counter()
     await db.ensure_stock_exchange_official_daily_table()
     markets = ("SH", "SZ")
@@ -1610,10 +1667,19 @@ async def _sync_official(db, day, selected_codes, interval, repair, freeze=None)
         pending = [row for code, row in targets[market].items() if not coverage[market].get(code)]
         LOGGER.info("official %s day=%s pending=%d/%d repair=%s", market, day, len(pending),
                     len(targets[market]), repair)
+        options = {"plan": profile[market]} if profile else {}
         return await collect_exchange_official_rows(market, pending, day, db_tools=db,
-                                                    request_interval_seconds=interval)
+                                                    request_interval_seconds=interval, **options)
 
-    results = await asyncio.gather(*(collect(market) for market in markets))
+    LOGGER.info("official pacing day=%s plan=%s", day, profile or "normal")
+    tasks = [asyncio.create_task(collect(market)) for market in markets]
+    try:
+        results = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     summary = {"target_date": day, "status": "SUCCESS", "upserted": 0, "turnover_amount_count": 0}
     for market, result in zip(markets, results):
         codes = set(targets[market])
@@ -1637,7 +1703,7 @@ async def _sync_official(db, day, selected_codes, interval, repair, freeze=None)
             "unverified_count": len(no_bar), "unresolved_count": len(unresolved),
             "stopped_reason": result.get("stopped_reason"),
         }
-        for key in ("price_reused", "local_repairs", "price_seconds", "write_seconds", "write_count", "requests",
+        for key in ("pacing", "price_reused", "local_repairs", "price_seconds", "write_seconds", "write_count", "requests",
                     "metrics_rechecks", "metrics_recovered"):
             if key in result:
                 market_summary[key] = result[key]
