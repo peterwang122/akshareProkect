@@ -1331,7 +1331,9 @@ async def collect_exchange_official_rows(
     exchange, stock_rows, target_date, db_tools=None, request_interval_seconds=None, *, plan=None,
 ):
     """One market clock for the entire price pass, metrics pass and bounded recheck."""
-    interval = 1.0 / plan["rps"] if plan else official_request_interval(exchange, request_interval_seconds)
+    interval = (official_pacing.PACING_WINDOW_SECONDS / plan["rps"] if plan
+                else official_request_interval(exchange, request_interval_seconds))
+    cap = plan["rps"] if plan else (round(1 / interval, 3) if interval else None)
     workers = plan["workers"] if plan else 1
     limiter = OfficialExchangeRateLimiter(interval)
     clients = [OfficialExchangeHttpClient(exchange=exchange, limiter=limiter) for _ in range(workers)]
@@ -1448,7 +1450,7 @@ async def collect_exchange_official_rows(
         "price_count": prices, "price_seconds": round(price_seconds, 3), "price_reused": reused,
         "local_repairs": repaired, "write_seconds": round(write_seconds, 3),
         "requests": limiter.stats.summary(),
-        "pacing": {"rps_cap": round(1 / interval, 3) if interval else None,
+        "pacing": {"rps_cap": cap, "interval_ms": round(interval * 1000, 3),
                    "workers": workers, "peak_1s": limiter.stats.window.peak,
                    "slowdowns": limiter.slowdowns, "elapsed_s": round(time.perf_counter() - started, 3)},
         "stopped_reason": limiter.stopped_reason, "missing_codes": missing, "missing_count": len(missing),

@@ -168,6 +168,8 @@ def test_market_workers_share_budget_sessions_and_phase_barrier(monkeypatch):
     assert 1 < peak[0] <= len(sessions) <= 4
     assert order == [stock.SZSE_OFFICIAL_HISTORY_URL] * 12 + [stock.SZSE_OFFICIAL_KEY_INDEX_URL] * 12
     assert result["pacing"]["peak_1s"] <= 14
+    assert result["pacing"]["rps_cap"] == 14
+    assert result["pacing"]["interval_ms"] * 14 == pytest.approx(1040, abs=0.01)
     for stats in result["requests"].values():
         assert stats["http"] == {"200": 12}
         assert 0 < stats["p50_ms"] <= stats["p95_ms"] <= stats["p99_ms"]

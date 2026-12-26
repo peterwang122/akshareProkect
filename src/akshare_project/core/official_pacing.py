@@ -12,6 +12,9 @@ from akshare_project.core.paths import get_state_path
 LOG = logging.getLogger(__name__)
 MARKETS = ("SH", "SZ")
 MAX_RPS = 20
+# Thread scheduling and network jitter can compress arrivals relative to permits.
+# Spread each second of the scheduled budget over 1040 ms, never catch up.
+PACING_WINDOW_SECONDS = 1.04
 MAX_WORKERS = 6  # Leave connections for the advisory lock and coverage queries.
 QUOTA_HEADERS = frozenset({
     "retry-after", "ratelimit", "ratelimit-policy", "ratelimit-limit",
